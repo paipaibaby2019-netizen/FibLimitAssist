@@ -1,0 +1,1224 @@
+//+------------------------------------------------------------------+
+//|                                                      PATools.mq5  |
+//|        RTH 当日K线计数 + EMA + 缺口 + 按钮交易面板 (v1.00)         |
+//+------------------------------------------------------------------+
+// 说明: 原 TradingView 指标是"指标", 但 MQL5 指标线程禁止调用 OrderSend
+//       (编译期报错 "function is not allowed in indicator"), 因此带交易
+//       的版本必须以 EA 实现 —— 图表观感与指标一致 (K线计数 / EMA / 缺口),
+//       加载位置为"专家顾问"。
+//+------------------------------------------------------------------+
+#property copyright "PATools"
+#property version   "1.00"
+#property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "止损线 (可拖动) + MARKET/STOP/HALF/ALL/EVEN + 风险比例 0.5/1/2/3/5%"
+#property description "止盈两段: 2R 平一半, 4R 平一半"
+
+//------------------------------ 输入参数 ------------------------------//
+input group "=== Style ==="
+input color  InpTextColor   = clrBlack;   // 计数字体颜色
+input int    InpShowEvery   = 2;          // 每隔多少根K线标注一次
+input double InpPadFactor   = 0.6;        // 数字与最低价距离 (× ATR14)
+input double InpUIScale     = 1.0;        // 按钮缩放 (0.6~1.5)
+
+input group "=== Trend ==="
+input bool   InpShowEma     = true;       // 显示 EMA
+input int    InpEmaLen      = 20;         // EMA 周期
+input bool   InpColorByTrend= false;      // 数字按趋势着色 (EMA上方绿/下方红)
+input color  InpEmaUpColor  = clrTeal;    // EMA 上行颜色
+input color  InpEmaDnColor  = clrMaroon;  // EMA 下行颜色
+
+input group "=== Gap ==="
+input bool   InpShowGap     = true;       // 显示缺口
+input color  InpBullGapColor= C'76,175,80';   // 上涨缺口颜色
+input color  InpBearGapColor= C'255,82,82';   // 下跌缺口颜色
+input int    InpGapOpacity  = 88;         // 缺口透明度 (0-100, 越大越淡)
+input int    InpLookbackBars= 1000;       // 历史回放根数 (启动时重建缺口)
+
+input group "=== Trade ==="
+input color  InpSLColor     = C'244,67,54';    // 止损线颜色
+input double InpRiskDefault = 0.5;             // 启动风险比例 (%)
+input double InpTP1_R       = 2.0;             // 第一段止盈 (倍 R)
+input double InpTP2_R       = 4.0;             // 第二段止盈 (倍 R)
+input int    InpLotDecimals = 2;               // 手数截断小数位
+input long   InpMagic       = 20261228;        // 魔术号
+input string InpOrderComment= "PATools";       // 订单注释
+
+//------------------------------ 常量/全局 ------------------------------//
+#define DIR_FLAT  0
+#define DIR_UP    1
+#define DIR_DOWN -1
+
+string   g_prefix   = "PA_";
+double   g_uiScale  = 1.0;
+
+double   g_slPrice      = 0.0;    // 止损线价格
+int      g_side         = DIR_FLAT; // 当前方向 (由止损线与现价关系判定)
+double   g_riskPercent  = 0.5;    // 当前风险比例 (%)
+double   g_riskValues[5] = {0.5, 1.0, 2.0, 3.0, 5.0};
+
+datetime g_lastBarTime  = 0;      // 上次处理的已收线K线时间
+bool     g_histReady    = false;
+
+// 缺口记录 (box 的 MQL5 等价物)
+struct GapRec
+  {
+   string   name;      // 矩形对象名
+   bool     isUp;      // true=上涨缺口, false=下跌缺口
+   double   top;       // 上沿价格
+   double   bot;       // 下沿价格
+   datetime leftT;     // 左边界时间 (摆动点时间)
+   datetime topT;      // 上沿最后变化时间
+   datetime botT;      // 下沿最后变化时间
+   int      phase;     // 0=扩张阶段, 1=收缩阶段
+  };
+GapRec  g_gaps[];
+int     g_gapSeq = 0;
+
+//------------------------------ 小工具 ------------------------------//
+int UI(int px)   { return (int)MathRound(px * g_uiScale); }
+int Font(int px) { return (int)MathMax(6, (int)MathRound(px * g_uiScale)); }
+
+string SLName()     { return g_prefix + "SL"; }
+string RiskName()   { return g_prefix + "RISK"; }
+string HalfName()   { return g_prefix + "HALF"; }
+string AllName()    { return g_prefix + "ALL"; }
+string EvenName()   { return g_prefix + "EVEN"; }
+string MarketName() { return g_prefix + "MARKET"; }
+string StopName()   { return g_prefix + "STOP"; }
+
+// 颜色按透明度混入背景色 (MT5 OBJ_RECTANGLE 不支持 alpha, 用混色模拟)
+//   MQL5 的 color 内部为 0x00BBGGRR, 分量需按位取出
+color BlendColor(color c, color bg, int transparency)
+  {
+   double a = (100.0 - (double)transparency) / 100.0;   // 实色占比
+   if(a < 0.0) a = 0.0;
+   if(a > 1.0) a = 1.0;
+
+   uint cv  = (uint)c;
+   uint bgv = (uint)bg;
+   int r0 = (int)(cv  & 0xFF),       g0 = (int)((cv  >> 8) & 0xFF),  b0 = (int)((cv  >> 16) & 0xFF);
+   int r1 = (int)(bgv & 0xFF),       g1 = (int)((bgv >> 8) & 0xFF),  b1 = (int)((bgv >> 16) & 0xFF);
+
+   int r = (int)MathRound(r0 * a + r1 * (1.0 - a));
+   int g = (int)MathRound(g0 * a + g1 * (1.0 - a));
+   int b = (int)MathRound(b0 * a + b1 * (1.0 - a));
+   return (color)(r | (g << 8) | (b << 16));
+  }
+
+color ChartBg()
+  {
+   return (color)ChartGetInteger(0, CHART_COLOR_BACKGROUND);
+  }
+
+//------------------------------ 指标计算 ------------------------------//
+// ATR14 (手算, 不建指标句柄, 避免 CopyBuffer 同步问题)
+double CalcATR(int shift)
+  {
+   double sum = 0.0;
+   int    n   = 0;
+   for(int i = shift; i < shift + 14; i++)
+     {
+      double h  = iHigh (_Symbol, _Period, i);
+      double l  = iLow  (_Symbol, _Period, i);
+      double pc = iClose(_Symbol, _Period, i + 1);
+      if(h <= 0 || l <= 0 || pc <= 0) continue;
+      double tr = MathMax(h - l, MathMax(MathAbs(h - pc), MathAbs(l - pc)));
+      sum += tr;
+      n++;
+     }
+   return (n > 0) ? sum / n : 0.0;
+  }
+
+// 某根K线在"当日"的序号 (当日第一根 = 1)
+//   Pine: newDay = ta.change(time("D")) != 0 → count=1, 否则 count+=1
+//   MQL5: 以服务器时间的 86400 秒整数除作为"日"标识
+int DayCount(int shift)
+  {
+   datetime t = iTime(_Symbol, _Period, shift);
+   if(t == 0) return 0;
+   long dayKey = (long)t / 86400;
+   int  cnt    = 0;
+   for(int i = shift; i < shift + 2000; i++)
+     {
+      datetime ti = iTime(_Symbol, _Period, i);
+      if(ti == 0) break;
+      if(((long)ti) / 86400 != dayKey) break;
+      cnt++;
+     }
+   return cnt;
+  }
+
+// EMA 值缓存 (索引 = shift)
+double   g_emaVal[];
+int      g_emaOldest = 0;
+bool     g_emaReady  = false;
+
+// 计算 [0, oldestShift] 的 EMA, 结果写入 g_emaVal
+void ComputeEMA(int oldestShift)
+  {
+   g_emaReady = false;
+   if(InpEmaLen < 1) return;
+   int warm = InpEmaLen * 3;
+   int startShift = oldestShift + warm;
+
+   // 种子 = startShift 起最老的 emaLen 根收盘均值
+   double seed = 0.0;
+   int    n    = 0;
+   for(int i = startShift; i > startShift - InpEmaLen && i > 0; i--)
+     {
+      double c = iClose(_Symbol, _Period, i);
+      if(c <= 0) continue;
+      seed += c;
+      n++;
+     }
+   if(n == 0) return;
+
+   ArrayResize(g_emaVal, oldestShift + 1);
+   ArrayInitialize(g_emaVal, 0.0);
+
+   double val = seed / n;
+   double k   = 2.0 / (InpEmaLen + 1.0);
+   int    from = startShift - InpEmaLen + 1;
+   if(from < 0) from = 0;
+
+   for(int i = from; i >= 0; i--)     // 由老到新推进
+     {
+      double c = iClose(_Symbol, _Period, i);
+      if(c <= 0) continue;
+      val = c * k + val * (1.0 - k);
+      if(i <= oldestShift) g_emaVal[i] = val;
+     }
+   g_emaOldest = oldestShift;
+   g_emaReady  = true;
+  }
+
+// 画 EMA (EA 无 plot, 用逐段 OBJ_TREND 连接)
+void DrawEMA(int oldestShift)
+  {
+   if(!InpShowEma)
+     {
+      ObjectsDeleteAll(0, g_prefix + "EMA_");
+      return;
+     }
+   if(!g_emaReady) return;
+
+   bool rising  = (g_emaVal[0] > g_emaVal[1]);
+   color clr    = rising ? InpEmaUpColor : InpEmaDnColor;
+
+   int segCount = 0;
+   for(int i = oldestShift - 1; i >= 0; i--)     // 老 → 新
+     {
+      datetime t1 = iTime(_Symbol, _Period, i + 1);
+      datetime t2 = iTime(_Symbol, _Period, i);
+      double   p1 = g_emaVal[i + 1];
+      double   p2 = g_emaVal[i];
+      if(t1 == 0 || t2 == 0 || p1 <= 0 || p2 <= 0) continue;
+
+      string name = g_prefix + "EMA_" + IntegerToString(segCount);
+      if(ObjectFind(0, name) < 0)
+        {
+         if(!ObjectCreate(0, name, OBJ_TREND, 0, t1, p1, t2, p2)) continue;
+         ObjectSetInteger(0, name, OBJPROP_WIDTH, 2);
+         ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+        }
+      else
+        {
+         ObjectMove(0, name, 0, t1, p1);
+         ObjectMove(0, name, 1, t2, p2);
+        }
+      ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+      ObjectSetInteger(0, name, OBJPROP_RAY_LEFT, false);
+      ObjectSetInteger(0, name, OBJPROP_RAY_RIGHT, false);
+      segCount++;
+     }
+   // 清理多余段
+   for(int i = segCount; i < segCount + 300; i++)
+     {
+      string name = g_prefix + "EMA_" + IntegerToString(i);
+      if(ObjectFind(0, name) >= 0) ObjectDelete(0, name);
+     }
+  }
+
+// 画当日K线计数标注 (仅可见区, 与 Pine 的 inView 等价)
+void DrawCountLabels(int oldestShift)
+  {
+   ObjectsDeleteAll(0, g_prefix + "CNT_");
+   if(InpShowEvery < 1) return;
+
+   int idx  = 0;
+   int prevDayCount = DayCount(oldestShift);      // 最老一根的当日序号
+   long prevKey = (long)iTime(_Symbol, _Period, oldestShift) / 86400;
+
+   for(int i = oldestShift; i >= 0; i--)          // 老 → 新
+     {
+      datetime t = iTime(_Symbol, _Period, i);
+      if(t == 0) continue;
+      long key = (long)t / 86400;
+
+      int count;
+      if(i == oldestShift)              count = prevDayCount;
+      else if(key != prevKey)           count = 1;
+      else                              count = prevDayCount + 1;
+      prevDayCount = count;
+      prevKey      = key;
+      if(count <= 0) continue;
+
+      if(count % InpShowEvery != 0) continue;
+      if(idx >= 700) break;      // 与 Pine 的 max_labels_count 同理, 防止对象过多
+
+      double hi  = iHigh(_Symbol, _Period, i);
+      double lo  = iLow (_Symbol, _Period, i);
+      double cl  = iClose(_Symbol, _Period, i);
+      if(hi <= 0 || lo <= 0) continue;
+
+      double atr = CalcATR(i + 1);
+      double pad = MathMax(atr * InpPadFactor, MathMax((hi - lo) * 0.5, lo * 0.0002));
+
+      bool   highlight = (count == 18 || count == 40);
+      color  txtCol;
+      if(highlight)                       txtCol = clrRed;
+      else if(InpColorByTrend)            txtCol = (g_emaReady && i <= g_emaOldest && cl > g_emaVal[i]) ? clrGreen : clrRed;
+      else                                txtCol = InpTextColor;
+
+      string name = g_prefix + "CNT_" + IntegerToString(idx++);
+      if(ObjectCreate(0, name, OBJ_TEXT, 0, t, lo - pad))
+        {
+         ObjectSetString (0, name, OBJPROP_TEXT, IntegerToString(count));
+         ObjectSetString (0, name, OBJPROP_FONT, highlight ? "Arial Bold" : "Arial");
+         ObjectSetInteger(0, name, OBJPROP_FONTSIZE, Font(highlight ? 12 : 11));
+         ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_UPPER);   // 文字挂在点位下方, 水平居中
+         ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+         ObjectSetInteger(0, name, OBJPROP_BACK, false);
+         ObjectSetInteger(0, name, OBJPROP_COLOR, txtCol);
+        }
+     }
+  }
+
+// 统一重绘 EMA + 计数标注
+void RedrawAnnotations()
+  {
+   int firstVisible = (int)ChartGetInteger(0, CHART_FIRST_VISIBLE_BAR, 0);
+   int oldest       = (int)MathMax(firstVisible, 1);
+   if(oldest > InpLookbackBars) oldest = InpLookbackBars;
+   if(oldest < 1) oldest = 1;      // EMA 需要至少 2 个点
+
+   ComputeEMA(oldest);
+   DrawEMA(oldest);
+   DrawCountLabels(oldest);
+   ChartRedraw(0);
+  }
+
+//------------------------------ 缺口 (Pine box) ------------------------------//
+// 摆动点状态 (Pine 的 var 变量)
+datetime g_shLastBar = 0;    double g_shHighPx = 0.0;  double g_shMaxCls = 0.0;  bool g_shBroken = false;
+datetime g_slLastBar = 0;    double g_slLowPx  = 0.0;  double g_slMinCls = 0.0;  bool g_slBroken = false;
+
+string NextGapName() { return g_prefix + "GAP_" + IntegerToString(g_gapSeq++); }
+
+void RemoveGapAt(int i)
+  {
+   if(g_gaps[i].name != "")
+      ObjectDelete(0, g_gaps[i].name);
+   int n = ArraySize(g_gaps);
+   for(int k = i; k < n - 1; k++) g_gaps[k] = g_gaps[k + 1];
+   if(n > 0) ArrayResize(g_gaps, n - 1);
+  }
+
+// 用记录里的当前值刷新矩形对象 (若对象尚未创建则跳过)
+void RefreshGapObject(GapRec &g)
+  {
+   if(g.name == "") return;
+   datetime lt = g.leftT;
+   datetime rt = g.isUp ? g.topT : g.botT;
+   double   tp = MathMax(g.top, g.bot);
+   double   bt = MathMin(g.top, g.bot);
+   if(rt < lt) rt = lt;
+   ObjectMove(0, g.name, 0, lt, tp);
+   ObjectMove(0, g.name, 1, rt, bt);
+  }
+
+// 创建矩形对象 (记录里已有最终 top/bot/right)
+void CreateGapObject(int i)
+  {
+   GapRec g = g_gaps[i];
+   string name = NextGapName();
+   datetime lt = g.leftT;
+   datetime rt = g.isUp ? g.topT : g.botT;
+   if(rt < lt) rt = lt;
+   double tp = MathMax(g.top, g.bot);
+   double bt = MathMin(g.top, g.bot);
+   if(!ObjectCreate(0, name, OBJ_RECTANGLE, 0, lt, tp, rt, bt)) return;
+   ObjectSetInteger(0, name, OBJPROP_COLOR, BlendColor(g.isUp ? InpBullGapColor : InpBearGapColor,
+                                                       ChartBg(), InpGapOpacity));
+   ObjectSetInteger(0, name, OBJPROP_FILL, true);
+   ObjectSetInteger(0, name, OBJPROP_BACK, true);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
+   g_gaps[i].name = name;
+  }
+
+// 单根"已收线K线"的状态机推进 (s = 该K线在 MT5 的 shift; Pine 的 [0] == 此处 s)
+//   withObjects=false: 历史回放模式, 只为存活缺口在结束时建对象
+void ProcessClosedBar(int s, bool withObjects)
+  {
+   if(s < 1) return;
+
+   double h0 = iHigh(_Symbol,  _Period, s);
+   double l0 = iLow(_Symbol,   _Period, s);
+   double c0 = iClose(_Symbol, _Period, s);
+   double o0 = iOpen(_Symbol,  _Period, s);
+   double h1 = iHigh(_Symbol,  _Period, s + 1);
+   double l1 = iLow(_Symbol,   _Period, s + 1);
+   double h2 = iHigh(_Symbol,  _Period, s + 2);
+   double l2 = iLow(_Symbol,   _Period, s + 2);
+   double c1 = iClose(_Symbol, _Period, s + 1);
+   double c2 = iClose(_Symbol, _Period, s + 2);
+   if(h0 <= 0 || l0 <= 0 || c0 <= 0) return;
+
+   // ① 摆动高低点: high[1] > high[2] && high[1] > high[0]
+   bool pivotHigh = (h1 > h2 && h1 > h0 && h2 > 0);
+   bool pivotLow  = (l1 < l2 && l1 < l0 && l2 > 0);
+
+   if(pivotHigh)
+     {
+      g_shLastBar = iTime(_Symbol, _Period, s + 1);
+      g_shHighPx  = h1;
+      g_shMaxCls  = MathMax(c2, MathMax(c1, c0));
+      g_shBroken  = false;
+     }
+   if(pivotLow)
+     {
+      g_slLastBar = iTime(_Symbol, _Period, s + 1);
+      g_slLowPx   = l1;
+      g_slMinCls  = MathMin(c2, MathMin(c1, c0));
+      g_slBroken  = false;
+     }
+
+   // ② 收盘价突破摆动高点 → 立刻开一个上涨缺口 (上沿先取突破当根收盘价)
+   if(g_shHighPx > 0 && !g_shBroken && c0 > g_shHighPx)
+     {
+      g_shBroken = true;
+      if(InpShowGap)
+        {
+         GapRec g;
+         g.name  = "";
+         g.isUp  = true;
+         g.top   = c0;
+         g.bot   = g_shMaxCls;
+         g.leftT = g_shLastBar;
+         g.topT  = iTime(_Symbol, _Period, s);
+         g.botT  = g.topT;
+         g.phase = 0;
+         int n = ArraySize(g_gaps);
+         ArrayResize(g_gaps, n + 1);
+         g_gaps[n] = g;
+        }
+     }
+
+   // ③ 收盘价跌破摆动低点 → 立刻开一个下跌缺口 (下沿先取跌破当根收盘价)
+   if(g_slLowPx > 0 && !g_slBroken && c0 < g_slLowPx)
+     {
+      g_slBroken = true;
+      if(InpShowGap)
+        {
+         GapRec g;
+         g.name  = "";
+         g.isUp  = false;
+         g.top   = g_slMinCls;
+         g.bot   = c0;
+         g.leftT = g_slLastBar;
+         g.topT  = iTime(_Symbol, _Period, s);
+         g.botT  = g.topT;
+         g.phase = 0;
+         int n = ArraySize(g_gaps);
+         ArrayResize(g_gaps, n + 1);
+         g_gaps[n] = g;
+        }
+     }
+
+   // ④ 跟踪所有缺口: 先扩张/收缩, 收缩到 0 则删除
+   if(!InpShowGap) return;
+   for(int i = ArraySize(g_gaps) - 1; i >= 0; i--)
+     {
+      GapRec g = g_gaps[i];
+      if(g.isUp)
+        {
+         if(g.phase == 0)
+           {
+            if(l0 < l1 && c0 <= o0)        // 第一根回调K线 → 转入收缩
+              {
+               g.phase = 1;
+               g.top   = c0;
+               g.topT  = iTime(_Symbol, _Period, s);
+              }
+            else if(c0 > g.top)            // 扩张: 上沿跟随最高收盘价
+              {
+               g.top  = c0;
+               g.topT = iTime(_Symbol, _Period, s);
+              }
+           }
+         else if(c0 < g.top)               // 收缩: 上沿跟随更低收盘价
+           {
+            g.top  = c0;
+            g.topT = iTime(_Symbol, _Period, s);
+           }
+         g_gaps[i] = g;
+         if(g.top <= g.bot)
+           {
+            RemoveGapAt(i);
+            continue;
+           }
+        }
+      else
+        {
+         if(g.phase == 0)
+           {
+            if(h0 > h1 && c0 >= o0)        // 第一根反弹K线 → 转入收缩
+              {
+               g.phase = 1;
+               g.bot   = c0;
+               g.botT  = iTime(_Symbol, _Period, s);
+              }
+            else if(c0 < g.bot)            // 扩张: 下沿跟随最低收盘价
+              {
+               g.bot  = c0;
+               g.botT = iTime(_Symbol, _Period, s);
+              }
+           }
+         else if(c0 > g.bot)               // 收缩: 下沿跟随更高收盘价
+           {
+            g.bot  = c0;
+            g.botT = iTime(_Symbol, _Period, s);
+           }
+         g_gaps[i] = g;
+         if(g.bot >= g.top)
+           {
+            RemoveGapAt(i);
+            continue;
+           }
+        }
+
+      if(withObjects)
+        {
+         if(g_gaps[i].name == "") CreateGapObject(i);
+         else                     RefreshGapObject(g_gaps[i]);
+        }
+     }
+  }
+
+// 启动时回放历史, 重建缺口 (Pine 每根K线跑一次, 这里按终态重建)
+void RebuildGaps()
+  {
+   g_gapSeq = 0;
+   ArrayResize(g_gaps, 0);
+   ObjectsDeleteAll(0, g_prefix + "GAP_");
+
+   g_shLastBar = 0; g_shHighPx = 0.0; g_shMaxCls = 0.0; g_shBroken = false;
+   g_slLastBar = 0; g_slLowPx  = 0.0; g_slMinCls = 0.0; g_slBroken = false;
+
+   int lookback = InpLookbackBars;
+   int bars     = Bars(_Symbol, _Period);
+   if(lookback > bars - 3) lookback = (int)MathMax(1, bars - 3);
+
+   for(int s = lookback; s >= 1; s--)
+      ProcessClosedBar(s, false);
+
+   // 回放结束, 为存活缺口建对象
+   for(int i = 0; i < ArraySize(g_gaps); i++)
+      if(g_gaps[i].name == "") CreateGapObject(i);
+  }
+
+//------------------------------ 交易 ------------------------------//
+// 方向由"止损线 vs 现价"判定: 线在价格下方 → 做多; 线在价格上方 → 做空
+int Side()
+  {
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(g_slPrice <= 0.0 || bid <= 0.0) return DIR_FLAT;
+   if(g_slPrice < bid) return DIR_UP;
+   if(g_slPrice > bid) return DIR_DOWN;
+   return DIR_FLAT;
+  }
+
+ENUM_ORDER_TYPE_FILLING GetFillModeFor(string sym)
+  {
+   long mode = SymbolInfoInteger(sym, SYMBOL_FILLING_MODE);
+   if((mode & SYMBOL_FILLING_FOK) != 0) return ORDER_FILLING_FOK;
+   if((mode & SYMBOL_FILLING_IOC) != 0) return ORDER_FILLING_IOC;
+   return ORDER_FILLING_RETURN;
+  }
+ENUM_ORDER_TYPE_FILLING GetFillMode() { return GetFillModeFor(_Symbol); }
+
+// 手数 = 余额 × 风险% ÷ (止损距离对应的每手亏损)
+double CalcLot(double entry, double sl)
+  {
+   double riskMoney = AccountInfoDouble(ACCOUNT_BALANCE) * g_riskPercent / 100.0;
+   double dist      = MathAbs(entry - sl);
+   double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   if(dist <= 0.0 || tickSize <= 0.0 || tickValue <= 0.0) return 0.0;
+
+   double raw = riskMoney * tickSize / (dist * tickValue);
+   double lot = MathFloor(raw * MathPow(10, InpLotDecimals) + 1e-9) / MathPow(10, InpLotDecimals);
+
+   double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(step > 0.0) lot = MathFloor(lot / step + 1e-9) * step;
+
+   double vmax = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   if(vmax > 0.0 && lot > vmax) lot = MathFloor(vmax / (step > 0.0 ? step : 0.01)) * (step > 0.0 ? step : 0.01);
+
+   if(lot < 0.0) lot = 0.0;
+   return lot;
+  }
+
+// 拆两段: 返回 true=拆成功 (两笔各一半), false=只能单笔 (手数太小)
+bool SplitLot(double lot, double &lot1, double &lot2)
+  {
+   double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double vmin = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   if(step <= 0.0) step = 0.01;
+
+   double half = MathFloor((lot / 2.0) / step + 1e-9) * step;
+   if(half < vmin)
+     {
+      lot1 = lot;
+      lot2 = 0.0;
+      return false;
+     }
+   lot2 = lot - half;
+   if(lot2 < vmin)
+     {
+      lot1 = lot;
+      lot2 = 0.0;
+      return false;
+     }
+   lot1 = half;
+   return true;
+  }
+
+void SendMarketOrder(int dir, double sl, double tp, double lot)
+  {
+   MqlTradeRequest req;
+   MqlTradeResult  res;
+   ZeroMemory(req);
+   ZeroMemory(res);
+
+   req.action       = TRADE_ACTION_DEAL;
+   req.symbol       = _Symbol;
+   req.magic        = InpMagic;
+   req.volume       = lot;
+   req.sl           = NormalizeDouble(sl, _Digits);
+   req.tp           = NormalizeDouble(tp, _Digits);
+   req.deviation    = 20;
+   req.type         = (dir == DIR_UP) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   req.type_filling = GetFillMode();
+   req.type_time    = ORDER_TIME_GTC;
+   req.comment      = InpOrderComment;
+   req.price        = (dir == DIR_UP) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK)
+                                      : SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   if(!OrderSend(req, res) || (res.retcode != TRADE_RETCODE_DONE && res.retcode != TRADE_RETCODE_PLACED))
+     {
+      Alert("[PATools] 市价下单失败 retcode=", res.retcode, " ", res.comment);
+      return;
+     }
+   Print("[PATools] 市价成交 ticket=", res.order, " ", (dir == DIR_UP ? "BUY" : "SELL"),
+         " vol=", DoubleToString(lot, InpLotDecimals),
+         " SL=", DoubleToString(sl, _Digits), " TP=", DoubleToString(tp, _Digits));
+  }
+
+void SendStopOrder(int dir, double price, double sl, double tp, double lot)
+  {
+   MqlTradeRequest req;
+   MqlTradeResult  res;
+   ZeroMemory(req);
+   ZeroMemory(res);
+
+   req.action       = TRADE_ACTION_PENDING;
+   req.symbol       = _Symbol;
+   req.magic        = InpMagic;
+   req.volume       = lot;
+   req.price        = NormalizeDouble(price, _Digits);
+   req.sl           = NormalizeDouble(sl, _Digits);
+   req.tp           = NormalizeDouble(tp, _Digits);
+   req.deviation    = 20;
+   req.type         = (dir == DIR_UP) ? ORDER_TYPE_BUY_STOP : ORDER_TYPE_SELL_STOP;
+   req.type_filling = GetFillMode();
+   req.type_time    = ORDER_TIME_GTC;
+   req.comment      = InpOrderComment;
+
+   if(!OrderSend(req, res) || (res.retcode != TRADE_RETCODE_DONE && res.retcode != TRADE_RETCODE_PLACED))
+     {
+      Alert("[PATools] 突破单挂失败 retcode=", res.retcode, " ", res.comment);
+      return;
+     }
+   Print("[PATools] 突破单挂成功 ticket=", res.order, " ", (dir == DIR_UP ? "BUY" : "SELL"), " STOP",
+         " vol=", DoubleToString(lot, InpLotDecimals),
+         " entry=", DoubleToString(price, _Digits),
+         " SL=", DoubleToString(sl, _Digits), " TP=", DoubleToString(tp, _Digits));
+  }
+
+// MARKET: 市价开两笔, TP1 = 2R 一半, TP2 = 4R 一半; SL = 止损线
+void PlaceMarket()
+  {
+   int dir = Side();
+   if(dir == DIR_FLAT)
+     {
+      Alert("[PATools] 止损线未设置或与现价重合, 无法判定方向");
+      return;
+     }
+
+   double entry = (dir == DIR_UP) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK)
+                                  : SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double sl    = g_slPrice;
+   if(entry <= 0.0) { Alert("[PATools] 现价无效"); return; }
+   if(dir == DIR_UP   && sl >= entry) { Alert("[PATools] 做多要求止损线低于现价"); return; }
+   if(dir == DIR_DOWN && sl <= entry) { Alert("[PATools] 做空要求止损线高于现价"); return; }
+
+   double r   = MathAbs(entry - sl);
+   double tp1 = (dir == DIR_UP) ? entry + InpTP1_R * r : entry - InpTP1_R * r;
+   double tp2 = (dir == DIR_UP) ? entry + InpTP2_R * r : entry - InpTP2_R * r;
+
+   double lot = CalcLot(entry, sl);
+   double vmin = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   if(lot < vmin)
+     {
+      Alert("[PATools] 计算手数 ", DoubleToString(lot, InpLotDecimals),
+            " 小于最小手数 ", DoubleToString(vmin, InpLotDecimals), ", 拒绝下单");
+      return;
+     }
+
+   double lot1, lot2;
+   if(SplitLot(lot, lot1, lot2))
+     {
+      SendMarketOrder(dir, sl, tp1, lot1);
+      SendMarketOrder(dir, sl, tp2, lot2);
+     }
+   else
+     {
+      SendMarketOrder(dir, sl, tp1, lot1);
+      Print("[PATools] 手数不足以拆分两段止盈, 已单笔下单 (TP1=", DoubleToString(tp1, _Digits), ")");
+     }
+  }
+
+// STOP: 最新已收线K线 High/Low ± 1 tick 挂突破单, 同样两段止盈
+void PlaceStop()
+  {
+   int dir = Side();
+   if(dir == DIR_FLAT)
+     {
+      Alert("[PATools] 止损线未设置或与现价重合, 无法判定方向");
+      return;
+     }
+
+   double lastHigh = iHigh(_Symbol, _Period, 1);
+   double lastLow  = iLow (_Symbol, _Period, 1);
+   if(lastHigh <= 0.0 || lastLow <= 0.0)
+     {
+      Alert("[PATools] 最新已收线K线数据无效");
+      return;
+     }
+
+   double entry = (dir == DIR_UP) ? NormalizeDouble(lastHigh + _Point, _Digits)
+                                  : NormalizeDouble(lastLow  - _Point, _Digits);
+   double sl    = g_slPrice;
+   double ask   = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid   = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+
+   if(dir == DIR_UP)
+     {
+      if(entry <= ask)                 { Alert("[PATools] 价格已高于突破价, 请改用 MARKET"); return; }
+      if(sl >= entry)                  { Alert("[PATools] 做多要求止损线低于挂单价"); return; }
+     }
+   else
+     {
+      if(entry >= bid)                 { Alert("[PATools] 价格已低于突破价, 请改用 MARKET"); return; }
+      if(sl <= entry)                  { Alert("[PATools] 做空要求止损线高于挂单价"); return; }
+     }
+
+   double r   = MathAbs(entry - sl);
+   double tp1 = (dir == DIR_UP) ? entry + InpTP1_R * r : entry - InpTP1_R * r;
+   double tp2 = (dir == DIR_UP) ? entry + InpTP2_R * r : entry - InpTP2_R * r;
+
+   double lot  = CalcLot(entry, sl);
+   double vmin = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   if(lot < vmin)
+     {
+      Alert("[PATools] 计算手数 ", DoubleToString(lot, InpLotDecimals),
+            " 小于最小手数 ", DoubleToString(vmin, InpLotDecimals), ", 拒绝挂单");
+      return;
+     }
+
+   double lot1, lot2;
+   if(SplitLot(lot, lot1, lot2))
+     {
+      SendStopOrder(dir, entry, sl, tp1, lot1);
+      SendStopOrder(dir, entry, sl, tp2, lot2);
+     }
+   else
+     {
+      SendStopOrder(dir, entry, sl, tp1, lot1);
+      Print("[PATools] 手数不足以拆分两段止盈, 已单笔挂单 (TP1=", DoubleToString(tp1, _Digits), ")");
+     }
+  }
+
+// ALL: 平掉当前品种全部持仓
+void CloseAllPositions()
+  {
+   int closed = 0, failed = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      string sym = PositionGetString(POSITION_SYMBOL);
+      if(sym != _Symbol) continue;
+
+      long   ptype = PositionGetInteger(POSITION_TYPE);
+      double vol   = PositionGetDouble(POSITION_VOLUME);
+
+      MqlTradeRequest req;
+      MqlTradeResult  res;
+      ZeroMemory(req);
+      ZeroMemory(res);
+      req.action       = TRADE_ACTION_DEAL;
+      req.symbol       = sym;
+      req.volume       = vol;
+      req.position     = ticket;
+      req.magic        = PositionGetInteger(POSITION_MAGIC);
+      req.deviation    = 20;
+      req.type_filling = GetFillModeFor(sym);
+      if(ptype == POSITION_TYPE_BUY)
+        {
+         req.type  = ORDER_TYPE_SELL;
+         req.price = SymbolInfoDouble(sym, SYMBOL_BID);
+        }
+      else
+        {
+         req.type  = ORDER_TYPE_BUY;
+         req.price = SymbolInfoDouble(sym, SYMBOL_ASK);
+        }
+
+      if(OrderSend(req, res) && res.retcode == TRADE_RETCODE_DONE) closed++;
+      else
+        {
+         failed++;
+         Print("[PATools] 平仓失败 ticket=", ticket, " retcode=", res.retcode, " ", res.comment);
+        }
+     }
+   Print("[PATools] 当前品种(", _Symbol, ")清仓完成: 成功=", closed, " 失败=", failed);
+  }
+
+// HALF: 每个持仓砍半平仓, 砍半后不足最小手数则整笔平
+void CloseHalfPositions()
+  {
+   int halfClosed = 0, fullClosed = 0, failed = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      string sym = PositionGetString(POSITION_SYMBOL);
+      if(sym != _Symbol) continue;
+
+      long   ptype = PositionGetInteger(POSITION_TYPE);
+      double vol   = PositionGetDouble(POSITION_VOLUME);
+      long   magic = PositionGetInteger(POSITION_MAGIC);
+
+      double step = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
+      double vmin = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+      if(step <= 0.0) step = 0.01;
+
+      double half     = MathFloor((vol / 2.0) / step + 1e-9) * step;
+      bool   fullClose = (half < vmin);
+
+      MqlTradeRequest req;
+      MqlTradeResult  res;
+      ZeroMemory(req);
+      ZeroMemory(res);
+      req.action       = TRADE_ACTION_DEAL;
+      req.symbol       = sym;
+      req.position     = ticket;
+      req.magic        = magic;
+      req.volume       = fullClose ? vol : half;
+      req.deviation    = 20;
+      req.type_filling = GetFillModeFor(sym);
+      if(ptype == POSITION_TYPE_BUY)
+        {
+         req.type  = ORDER_TYPE_SELL;
+         req.price = SymbolInfoDouble(sym, SYMBOL_BID);
+        }
+      else
+        {
+         req.type  = ORDER_TYPE_BUY;
+         req.price = SymbolInfoDouble(sym, SYMBOL_ASK);
+        }
+
+      if(OrderSend(req, res) && res.retcode == TRADE_RETCODE_DONE)
+        {
+         if(fullClose) fullClosed++;
+         else          halfClosed++;
+        }
+      else
+        {
+         failed++;
+         Print("[PATools] 平一半失败 ticket=", ticket, " retcode=", res.retcode, " ", res.comment);
+        }
+     }
+   Print("[PATools] 当前品种(", _Symbol, ")平一半: 半平=", halfClosed, " 全平=", fullClosed, " 失败=", failed);
+  }
+
+// EVEN: 盈利仓位把 SL 推到入场价; 亏损仓位把 TP 拉到入场价 (价格回到入场即保本)
+void DoEven()
+  {
+   int modified = 0, failed = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      string sym = PositionGetString(POSITION_SYMBOL);
+      if(sym != _Symbol) continue;
+
+      double open   = PositionGetDouble(POSITION_PRICE_OPEN);
+      double profit = PositionGetDouble(POSITION_PROFIT);
+      double sl     = PositionGetDouble(POSITION_SL);
+      double tp     = PositionGetDouble(POSITION_TP);
+
+      if(profit > 0.0) sl = open;
+      else             tp = open;
+
+      MqlTradeRequest req;
+      MqlTradeResult  res;
+      ZeroMemory(req);
+      ZeroMemory(res);
+      req.action   = TRADE_ACTION_SLTP;
+      req.symbol   = sym;
+      req.position = ticket;
+      req.sl       = NormalizeDouble(sl, _Digits);
+      req.tp       = NormalizeDouble(tp, _Digits);
+
+      if(OrderSend(req, res) && res.retcode == TRADE_RETCODE_DONE) modified++;
+      else
+        {
+         failed++;
+         Print("[PATools] 推平保失败 ticket=", ticket, " retcode=", res.retcode, " ", res.comment);
+        }
+     }
+   Print("[PATools] 推平保完成: 成功=", modified, " 失败=", failed);
+  }
+
+// RISK: 0.5 → 1 → 2 → 3 → 5 → 0.5
+void CycleRisk()
+  {
+   int idx = 0;
+   for(int i = 0; i < ArraySize(g_riskValues); i++)
+      if(MathAbs(g_riskValues[i] - g_riskPercent) < 1e-9) { idx = i; break; }
+   idx = (idx + 1) % ArraySize(g_riskValues);
+   g_riskPercent = g_riskValues[idx];
+   Print("[PATools] 风险比例切换为 ", DoubleToString(g_riskPercent, 2), "%");
+  }
+
+//------------------------------ UI ------------------------------//
+datetime g_lastProcessedBar = 0;   // 已推进状态机的K线时间 (防重复处理)
+datetime g_lastChartEvtMs   = 0;
+
+string RiskText()
+  {
+   string s = DoubleToString(g_riskPercent, 2);
+   int len = StringLen(s);
+   while(len > 1 && StringGetCharacter(s, len - 1) == '0')
+     {
+      s = StringSubstr(s, 0, len - 1);
+      len--;
+     }
+   if(len > 1 && StringGetCharacter(s, len - 1) == '.')
+      s = StringSubstr(s, 0, len - 1);
+   return s + "%";
+  }
+
+bool CreateUIButton(string name, int w, string text, color bg, string tip)
+  {
+   if(ObjectFind(0, name) < 0)
+     {
+      if(!ObjectCreate(0, name, OBJ_BUTTON, 0, 0, 0)) return false;
+     }
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, UI(w));
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, UI(24));
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, false);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, Font(8));
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clrWhite);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, bg);
+   ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+   ObjectSetInteger(0, name, OBJPROP_STATE, false);
+   ObjectSetString (0, name, OBJPROP_FONT, "Arial");
+   ObjectSetString (0, name, OBJPROP_TEXT, text);
+   ObjectSetString (0, name, OBJPROP_TOOLTIP, tip);
+   return true;
+  }
+
+void CreateAllButtons()
+  {
+   CreateUIButton(MarketName(), 100, "MARKET", C'140,140,140',
+                  "市价下单: 止损=止损线, 止盈分两段 (2R 平一半 / 4R 平一半)");
+   CreateUIButton(StopName(),   100, "STOP",   C'140,140,140',
+                  "突破挂单: 最新已收线K线 High+1tick (多) / Low-1tick (空), SL=止损线, 两段止盈");
+   CreateUIButton(RiskName(),    62, RiskText(), C'90,90,90',
+                  "点击切换单笔风险: 0.5% → 1% → 2% → 3% → 5%");
+   CreateUIButton(HalfName(),    70, "HALF",   C'120,120,120', "平掉当前品种每个持仓的一半");
+   CreateUIButton(AllName(),     60, "ALL",    C'120,120,120', "平掉当前品种全部持仓");
+   CreateUIButton(EvenName(),    70, "EVEN",   C'120,120,120',
+                  "推平保: 盈利仓位 SL 移到入场价; 亏损仓位 TP 移到入场价");
+  }
+
+// 布局: 左下 MARKET / STOP, 右下 RISK / HALF / ALL / EVEN
+void LayoutUI()
+  {
+   int w = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+   int h = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
+   int y = h - UI(34);
+
+   // 左侧
+   ObjectSetInteger(0, MarketName(), OBJPROP_XDISTANCE, UI(10));
+   ObjectSetInteger(0, MarketName(), OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, StopName(),   OBJPROP_XDISTANCE, UI(10) + UI(104));
+   ObjectSetInteger(0, StopName(),   OBJPROP_YDISTANCE, y);
+
+   // 右侧 (从右往左: EVEN, ALL, HALF, RISK)
+   int rightEdge = w - UI(10);
+   int xEven = rightEdge - UI(70);
+   int xAll  = xEven - UI(64);
+   int xHalf = xAll  - UI(64);
+   int xRisk = xHalf - UI(66);
+
+   ObjectSetInteger(0, EvenName(), OBJPROP_XDISTANCE, xEven);
+   ObjectSetInteger(0, EvenName(), OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, AllName(),  OBJPROP_XDISTANCE, xAll);
+   ObjectSetInteger(0, AllName(),  OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, HalfName(), OBJPROP_XDISTANCE, xHalf);
+   ObjectSetInteger(0, HalfName(), OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, RiskName(), OBJPROP_XDISTANCE, xRisk);
+   ObjectSetInteger(0, RiskName(), OBJPROP_YDISTANCE, y);
+  }
+
+// 按钮文字/颜色随方向与风险档位刷新
+void UpdateUI()
+  {
+   int side = Side();
+   g_side = side;
+
+   string mktText = (side == DIR_UP) ? "BUY MKT" : ((side == DIR_DOWN) ? "SELL MKT" : "--");
+   color  mktBg   = (side == DIR_UP) ? C'76,175,80' : ((side == DIR_DOWN) ? C'244,67,54' : C'140,140,140');
+   ObjectSetString (0, MarketName(), OBJPROP_TEXT, mktText);
+   ObjectSetInteger(0, MarketName(), OBJPROP_BGCOLOR, mktBg);
+
+   string stpText = (side == DIR_UP) ? "BUY STP" : ((side == DIR_DOWN) ? "SELL STP" : "--");
+   color  stpBg   = (side == DIR_UP) ? C'76,175,80' : ((side == DIR_DOWN) ? C'244,67,54' : C'140,140,140');
+   ObjectSetString (0, StopName(), OBJPROP_TEXT, stpText);
+   ObjectSetInteger(0, StopName(), OBJPROP_BGCOLOR, stpBg);
+
+   ObjectSetString(0, RiskName(), OBJPROP_TEXT, RiskText());
+
+   ChartRedraw(0);
+  }
+
+//------------------------------ 止损线 ------------------------------//
+void SaveSL()
+  {
+   string key = g_prefix + "SLPX";
+   GlobalVariableTemp(key);
+   GlobalVariableSet(key, g_slPrice);
+  }
+
+bool LoadSL()
+  {
+   string key = g_prefix + "SLPX";
+   if(!GlobalVariableCheck(key)) return false;
+   double v = GlobalVariableGet(key);
+   if(v <= 0.0) return false;
+   g_slPrice = v;
+   return true;
+  }
+
+void CreateSLLine()
+  {
+   if(ObjectFind(0, SLName()) < 0)
+      ObjectCreate(0, SLName(), OBJ_HLINE, 0, 0, g_slPrice);
+
+   ObjectSetDouble (0, SLName(), OBJPROP_PRICE, g_slPrice);
+   ObjectSetInteger(0, SLName(), OBJPROP_COLOR, InpSLColor);
+   ObjectSetInteger(0, SLName(), OBJPROP_STYLE, STYLE_DASHDOT);
+   ObjectSetInteger(0, SLName(), OBJPROP_WIDTH, 1);
+   ObjectSetInteger(0, SLName(), OBJPROP_SELECTABLE, true);    // 可拖动
+   ObjectSetInteger(0, SLName(), OBJPROP_SELECTED, false);
+   ObjectSetInteger(0, SLName(), OBJPROP_HIDDEN, false);
+   ObjectSetInteger(0, SLName(), OBJPROP_BACK, false);
+   ObjectSetString (0, SLName(), OBJPROP_TOOLTIP, "止损线 (可拖动): 线下=做多止损, 线上=做空止损; 同时用于仓位计算");
+  }
+
+void InitSLPrice()
+  {
+   if(LoadSL()) return;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double atr = CalcATR(1);
+   if(atr <= 0.0) atr = (bid > 0.0) ? bid * 0.002 : 10 * _Point;
+   g_slPrice = NormalizeDouble(bid - 2.0 * atr, _Digits);
+   if(g_slPrice <= 0.0) g_slPrice = NormalizeDouble(bid, _Digits);
+  }
+
+//------------------------------ 生命周期 ------------------------------//
+int OnInit()
+  {
+   g_uiScale = InpUIScale;
+   if(g_uiScale < 0.5) g_uiScale = 0.5;
+   if(g_uiScale > 3.0) g_uiScale = 3.0;
+
+   g_prefix = "PA_" + _Symbol + "_" + IntegerToString((int)Period()) + "_";
+
+   // 风险档位归一化 (input 可能是任意值)
+   g_riskPercent = InpRiskDefault;
+   bool found = false;
+   for(int i = 0; i < ArraySize(g_riskValues); i++)
+      if(MathAbs(g_riskValues[i] - g_riskPercent) < 1e-9) { found = true; break; }
+   if(!found) g_riskPercent = g_riskValues[0];
+
+   ObjectsDeleteAll(0, g_prefix);   // 清理上次残留
+
+   InitSLPrice();
+   CreateSLLine();
+   CreateAllButtons();
+   LayoutUI();
+   UpdateUI();
+
+   g_histReady = false;
+   // 数据已就绪时立即回放 (周末/收市无 tick 也能看到缺口)
+   if(Bars(_Symbol, _Period) > 10)
+     {
+      RebuildGaps();
+      g_lastProcessedBar = iTime(_Symbol, _Period, 1);
+      g_lastBarTime      = iTime(_Symbol, _Period, 0);
+      RedrawAnnotations();
+      g_histReady = true;
+     }
+
+   ChartSetInteger(0, CHART_EVENT_OBJECT_DELETE, true);
+   ChartRedraw(0);
+   return INIT_SUCCEEDED;
+  }
+
+void OnDeinit(const int reason)
+  {
+   SaveSL();
+   ObjectsDeleteAll(0, g_prefix);
+   ChartRedraw(0);
+  }
+
+void OnTick()
+  {
+   // 首次 tick 再回放历史 (确保K线已加载)
+   if(!g_histReady)
+     {
+      RebuildGaps();
+      g_lastProcessedBar = iTime(_Symbol, _Period, 1);
+      RedrawAnnotations();
+      g_histReady = true;
+      g_lastBarTime = iTime(_Symbol, _Period, 0);
+      UpdateUI();
+      return;
+     }
+
+   // 新K线: 推进一根已收线K线的状态机
+   datetime bt = iTime(_Symbol, _Period, 0);
+   if(bt == 0) return;
+   if(bt != g_lastBarTime)
+     {
+      g_lastBarTime = bt;
+      datetime closed = iTime(_Symbol, _Period, 1);
+      if(closed != g_lastProcessedBar)
+        {
+         ProcessClosedBar(1, true);
+         g_lastProcessedBar = closed;
+        }
+      RedrawAnnotations();
+     }
+
+   if(Side() != g_side) UpdateUI();
+  }
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+  {
+   if(id == CHARTEVENT_OBJECT_CLICK)
+     {
+      if(sparam == MarketName())
+        {
+         PlaceMarket();
+         ObjectSetInteger(0, MarketName(), OBJPROP_STATE, false);
+         ChartRedraw(0);
+         return;
+        }
+      if(sparam == StopName())
+        {
+         PlaceStop();
+         ObjectSetInteger(0, StopName(), OBJPROP_STATE, false);
+         ChartRedraw(0);
+         return;
+        }
+      if(sparam == HalfName())
+        {
+         CloseHalfPositions();
+         ObjectSetInteger(0, HalfName(), OBJPROP_STATE, false);
+         ChartRedraw(0);
+         return;
+        }
+      if(sparam == AllName())
+        {
+         CloseAllPositions();
+         ObjectSetInteger(0, AllName(), OBJPROP_STATE, false);
+         ChartRedraw(0);
+         return;
+        }
+      if(sparam == EvenName())
+        {
+         DoEven();
+         ObjectSetInteger(0, EvenName(), OBJPROP_STATE, false);
+         ChartRedraw(0);
+         return;
+        }
+      if(sparam == RiskName())
+        {
+         CycleRisk();
+         ObjectSetInteger(0, RiskName(), OBJPROP_STATE, false);
+         UpdateUI();
+         return;
+        }
+      return;
+     }
+
+   if(id == CHARTEVENT_OBJECT_DRAG)
+     {
+      if(sparam == SLName())
+        {
+         double p = ObjectGetDouble(0, SLName(), OBJPROP_PRICE, 0);
+         if(p > 0.0)
+           {
+            g_slPrice = NormalizeDouble(p, _Digits);
+            UpdateUI();
+           }
+        }
+      return;
+     }
+
+   if(id == CHARTEVENT_CHART_CHANGE)
+     {
+      // 缩放/拖动/改尺寸: 重新布局与重绘 (200ms 节流)
+      datetime now = (datetime)(GetTickCount() / 200);
+      if(now == g_lastChartEvtMs) return;
+      g_lastChartEvtMs = now;
+
+      LayoutUI();
+      RedrawAnnotations();
+      UpdateUI();
+      return;
+     }
+  }

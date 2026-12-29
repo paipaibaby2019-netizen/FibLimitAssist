@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.00"
+#property version   "1.10"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.10: K线计数与 EMA 仅统计 RTH 常规时段 (默认纽约 09:30-16:00), 自动处理美国夏令时/冬令时"
 #property description "止损线 (可拖动) + MARKET/STOP/HALF/ALL/EVEN + 风险比例 0.5/1/2/3/5%"
 #property description "止盈两段: 2R 平一半, 4R 平一半"
 
@@ -19,6 +20,12 @@ input color  InpTextColor   = clrBlack;   // 计数字体颜色
 input int    InpShowEvery   = 2;          // 每隔多少根K线标注一次
 input double InpPadFactor   = 0.6;        // 数字与最低价距离 (× ATR14)
 input double InpUIScale     = 1.0;        // 按钮缩放 (0.6~1.5)
+
+input group "=== RTH 常规交易时段 ==="
+input bool   InpRthOnly      = true;      // 仅统计/计算 RTH 时段 (关闭=全天)
+input string InpRthStart     = "09:30";   // RTH 开始 (纽约时间 HH:MM)
+input string InpRthEnd       = "16:00";   // RTH 结束 (纽约时间 HH:MM)
+input string InpServerGMTOff = "auto";    // 服务器时区: auto 或小时数 (如 2 / 3 / -5)
 
 input group "=== Trend ==="
 input bool   InpShowEma     = true;       // 显示 EMA
@@ -58,6 +65,12 @@ double   g_riskValues[5] = {0.5, 1.0, 2.0, 3.0, 5.0};
 
 datetime g_lastBarTime  = 0;      // 上次处理的已收线K线时间
 bool     g_histReady    = false;
+
+// RTH 会话参数
+int      g_rthStartMin     = 570;   // 09:30 (纽约时间, 分钟)
+int      g_rthEndMin       = 960;   // 16:00
+int      g_serverGmtSec    = 0;     // 服务器时间相对 GMT 的偏移 (秒)
+datetime g_lastOffsetCalc  = 0;     // 上次重算偏移的时间
 
 // 缺口记录 (box 的 MQL5 等价物)
 struct GapRec
@@ -110,6 +123,90 @@ color ChartBg()
    return (color)ChartGetInteger(0, CHART_COLOR_BACKGROUND);
   }
 
+//------------------------------ RTH 时段 ------------------------------//
+// 美国夏令时规则 (自 2007 起):
+//   开始 = 3 月第 2 个周日 02:00 本地标准时 (= 07:00 UTC)
+//   结束 = 11 月第 1 个周日 02:00 本地夏令时 (= 06:00 UTC)
+// 纽约: 冬令时 UTC-5 (EST) / 夏令时 UTC-4 (EDT)
+int ParseHHMM(string s)
+  {
+   int p = StringFind(s, ":");
+   if(p <= 0) return -1;
+   int h = (int)StringToInteger(StringSubstr(s, 0, p));
+   int m = (int)StringToInteger(StringSubstr(s, p + 1));
+   if(h < 0 || h > 23 || m < 0 || m > 59) return -1;
+   return h * 60 + m;
+  }
+
+// 某年某月的第 n 个周日 (00:00)
+datetime NthSunday(int year, int month, int n)
+  {
+   MqlDateTime d;
+   ZeroMemory(d);
+   d.year = year; d.mon = month; d.day = 1;
+   datetime first = StructToTime(d);
+   MqlDateTime f;
+   TimeToStruct(first, f);            // f.day_of_week: 0=周日
+   int day = 1 + ((7 - f.day_of_week) % 7) + (n - 1) * 7;
+   ZeroMemory(d);
+   d.year = year; d.mon = month; d.day = day;
+   return StructToTime(d);
+  }
+
+bool IsUSDST(datetime utc)
+  {
+   MqlDateTime u;
+   TimeToStruct(utc, u);
+   datetime dstStart = NthSunday(u.year, 3, 2)  + 7 * 3600;   // 07:00 UTC
+   datetime dstEnd   = NthSunday(u.year, 11, 1) + 6 * 3600;   // 06:00 UTC
+   return (utc >= dstStart && utc < dstEnd);
+  }
+
+// 服务器 → UTC → 纽约本地 (返回"伪 UTC", 只用于取年月日时分)
+datetime ToNY(datetime serverT)
+  {
+   long utc = (long)serverT - (long)g_serverGmtSec;
+   int  off = IsUSDST((datetime)utc) ? (-4 * 3600) : (-5 * 3600);
+   return (datetime)(utc + off);
+  }
+
+// 服务器时区: auto = 用 TimeCurrent() 与 TimeGMT() 的差值 (按 15 分钟取整); 否则用输入的小时数
+void UpdateServerOffset()
+  {
+   string s = InpServerGMTOff;
+   StringTrimLeft(s);
+   StringTrimRight(s);
+   if(StringLen(s) > 0 && StringCompare(s, "auto", false) != 0)
+     {
+      g_serverGmtSec = (int)MathRound(StringToDouble(s) * 3600.0);
+     }
+   else
+     {
+      long diff = (long)TimeCurrent() - (long)TimeGMT();
+      g_serverGmtSec = (int)(MathRound((double)diff / 900.0) * 900);
+     }
+   g_lastOffsetCalc = TimeCurrent();
+  }
+
+bool InRTH(datetime serverT)
+  {
+   if(!InpRthOnly) return true;
+   if(serverT == 0) return false;
+   if(_Period >= PERIOD_D1) return true;   // 日线及以上无"时段"概念, 一律算入
+   MqlDateTime t;
+   TimeToStruct(ToNY(serverT), t);
+   int m = t.hour * 60 + t.min;
+   return (m >= g_rthStartMin && m < g_rthEndMin);
+  }
+
+// RTH 会话标识 (纽约日期)
+long RthSession(datetime serverT)
+  {
+   MqlDateTime t;
+   TimeToStruct(ToNY(serverT), t);
+   return (long)t.year * 10000 + t.mon * 100 + t.day;
+  }
+
 //------------------------------ 指标计算 ------------------------------//
 // ATR14 (手算, 不建指标句柄, 避免 CopyBuffer 同步问题)
 double CalcATR(int shift)
@@ -129,20 +226,23 @@ double CalcATR(int shift)
    return (n > 0) ? sum / n : 0.0;
   }
 
-// 某根K线在"当日"的序号 (当日第一根 = 1)
+// 某根K线在"当前 RTH 会话"内的序号 (会话第一根 = 1; 非 RTH 返回 0)
 //   Pine: newDay = ta.change(time("D")) != 0 → count=1, 否则 count+=1
-//   MQL5: 以服务器时间的 86400 秒整数除作为"日"标识
+//   本版: 日界改为"纽约日期", 且只统计 RTH 时段的K线
 int DayCount(int shift)
   {
    datetime t = iTime(_Symbol, _Period, shift);
    if(t == 0) return 0;
-   long dayKey = (long)t / 86400;
-   int  cnt    = 0;
-   for(int i = shift; i < shift + 2000; i++)
+   if(!InRTH(t)) return 0;
+
+   long ses = RthSession(t);
+   int  cnt = 0;
+   for(int i = shift; i < shift + 3000; i++)
      {
       datetime ti = iTime(_Symbol, _Period, i);
       if(ti == 0) break;
-      if(((long)ti) / 86400 != dayKey) break;
+      if(!InRTH(ti)) break;             // 出了 RTH 就断开
+      if(RthSession(ti) != ses) break;  // 跨日
       cnt++;
      }
    return cnt;
@@ -150,22 +250,27 @@ int DayCount(int shift)
 
 // EMA 值缓存 (索引 = shift)
 double   g_emaVal[];
+bool     g_emaRth[];              // 该K线是否属于 RTH (决定是否画该段)
 int      g_emaOldest = 0;
 bool     g_emaReady  = false;
 
 // 计算 [0, oldestShift] 的 EMA, 结果写入 g_emaVal
+//   RTH 模式下只用 RTH 时段的收盘价推进 EMA, 非 RTH 时段保持上一值
 void ComputeEMA(int oldestShift)
   {
    g_emaReady = false;
    if(InpEmaLen < 1) return;
-   int warm = InpEmaLen * 3;
+   int warm = InpEmaLen * 4;
    int startShift = oldestShift + warm;
 
-   // 种子 = startShift 起最老的 emaLen 根收盘均值
+   // 种子 = 从 startShift 往回找 emaLen 根 (RTH 模式下只取 RTH 根) 的收盘均值
    double seed = 0.0;
    int    n    = 0;
-   for(int i = startShift; i > startShift - InpEmaLen && i > 0; i--)
+   for(int i = startShift; i < startShift + InpEmaLen * 20 && i > 0 && n < InpEmaLen; i++)
      {
+      datetime ti = iTime(_Symbol, _Period, i);
+      if(ti == 0) break;
+      if(!InRTH(ti)) continue;
       double c = iClose(_Symbol, _Period, i);
       if(c <= 0) continue;
       seed += c;
@@ -174,7 +279,9 @@ void ComputeEMA(int oldestShift)
    if(n == 0) return;
 
    ArrayResize(g_emaVal, oldestShift + 1);
+   ArrayResize(g_emaRth, oldestShift + 1);
    ArrayInitialize(g_emaVal, 0.0);
+   ArrayInitialize(g_emaRth, 0);
 
    double val = seed / n;
    double k   = 2.0 / (InpEmaLen + 1.0);
@@ -183,10 +290,15 @@ void ComputeEMA(int oldestShift)
 
    for(int i = from; i >= 0; i--)     // 由老到新推进
      {
-      double c = iClose(_Symbol, _Period, i);
-      if(c <= 0) continue;
-      val = c * k + val * (1.0 - k);
-      if(i <= oldestShift) g_emaVal[i] = val;
+      datetime ti = iTime(_Symbol, _Period, i);
+      bool     rth = InRTH(ti);
+      double   c   = iClose(_Symbol, _Period, i);
+      if(c > 0 && rth) val = c * k + val * (1.0 - k);   // 只在 RTH 时段推进
+      if(i <= oldestShift)
+        {
+         g_emaVal[i] = val;
+         g_emaRth[i] = rth;
+        }
      }
    g_emaOldest = oldestShift;
    g_emaReady  = true;
@@ -202,12 +314,27 @@ void DrawEMA(int oldestShift)
      }
    if(!g_emaReady) return;
 
-   bool rising  = (g_emaVal[0] > g_emaVal[1]);
+   int size = ArraySize(g_emaVal);
+   if(size < 2 || ArraySize(g_emaRth) < 2) return;
+
+   // 用最近两根 RTH 的 EMA 值判定斜率 (非 RTH 段的 EMA 是"保持值", 不能用于判斜率)
+   double v0 = 0.0, v1 = 0.0;
+   int    found = 0;
+   for(int i = 0; i < size && found < 2; i++)
+     {
+      if(!g_emaRth[i]) continue;
+      if(found == 0) v0 = g_emaVal[i];
+      else           v1 = g_emaVal[i];
+      found++;
+     }
+   bool  rising = (found == 2) ? (v0 > v1) : true;
    color clr    = rising ? InpEmaUpColor : InpEmaDnColor;
 
    int segCount = 0;
    for(int i = oldestShift - 1; i >= 0; i--)     // 老 → 新
      {
+      if(i + 1 >= size) continue;
+      if(!g_emaRth[i] || !g_emaRth[i + 1]) continue;   // 只画 RTH 内的段, 非 RTH 断开
       datetime t1 = iTime(_Symbol, _Period, i + 1);
       datetime t2 = iTime(_Symbol, _Period, i);
       double   p1 = g_emaVal[i + 1];
@@ -246,22 +373,29 @@ void DrawCountLabels(int oldestShift)
    ObjectsDeleteAll(0, g_prefix + "CNT_");
    if(InpShowEvery < 1) return;
 
-   int idx  = 0;
-   int prevDayCount = DayCount(oldestShift);      // 最老一根的当日序号
-   long prevKey = (long)iTime(_Symbol, _Period, oldestShift) / 86400;
+   int  idx      = 0;
+   bool havePrev = false;
+   int  prevCount = 0;
+   long prevSes   = 0;
 
    for(int i = oldestShift; i >= 0; i--)          // 老 → 新
      {
       datetime t = iTime(_Symbol, _Period, i);
       if(t == 0) continue;
-      long key = (long)t / 86400;
+      if(!InRTH(t))                               // 非 RTH: 不计数, 并断开连续性
+        {
+         havePrev = false;
+         continue;
+        }
 
+      long ses = RthSession(t);
       int count;
-      if(i == oldestShift)              count = prevDayCount;
-      else if(key != prevKey)           count = 1;
-      else                              count = prevDayCount + 1;
-      prevDayCount = count;
-      prevKey      = key;
+      if(!havePrev)             count = DayCount(i);   // 可见区最老一根, 回溯本会话序号
+      else if(ses != prevSes)   count = 1;             // 新会话
+      else                      count = prevCount + 1;
+      prevCount = count;
+      prevSes   = ses;
+      havePrev  = true;
       if(count <= 0) continue;
 
       if(count % InpShowEvery != 0) continue;
@@ -1076,6 +1210,21 @@ int OnInit()
 
    g_prefix = "PA_" + _Symbol + "_" + IntegerToString((int)Period()) + "_";
 
+   // RTH 参数解析
+   int rs = ParseHHMM(InpRthStart);
+   int re = ParseHHMM(InpRthEnd);
+   g_rthStartMin = (rs >= 0) ? rs : 570;
+   g_rthEndMin   = (re >= 0) ? re : 960;
+   if(g_rthEndMin <= g_rthStartMin)
+     {
+      g_rthStartMin = 570;
+      g_rthEndMin   = 960;
+     }
+   UpdateServerOffset();
+   Print("[PATools] 服务器GMT偏移=", DoubleToString((double)g_serverGmtSec / 3600.0, 2), "h",
+         InpRthOnly ? " | RTH=" + InpRthStart + "-" + InpRthEnd + " (纽约时间)" : " | RTH 过滤已关闭",
+         " | 当前纽约时间=", TimeToString(ToNY(TimeCurrent()), TIME_DATE | TIME_MINUTES));
+
    // 风险档位归一化 (input 可能是任意值)
    g_riskPercent = InpRiskDefault;
    bool found = false;
@@ -1134,6 +1283,7 @@ void OnTick()
    if(bt != g_lastBarTime)
      {
       g_lastBarTime = bt;
+      UpdateServerOffset();       // 服务器时区跨 DST 切换后自动跟随
       datetime closed = iTime(_Symbol, _Period, 1);
       if(closed != g_lastProcessedBar)
         {

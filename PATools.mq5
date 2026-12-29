@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.31"
+#property version   "1.40"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.40: 底部按钮左侧显示纽约时间 HH:MM:SS, 右侧显示当前K线收盘倒计时 MM:SS"
 #property description "v1.31: 默认两段止盈改为 1R / 3R"
 #property description "v1.30: 底部居中新增 CANCEL (撤全部挂单) / RESET (止损线重置到最新收盘K线低/高价, 有持仓也生效)"
 #property description "v1.20: 按钮与止损线水平对齐; MARKET/STOP 靠右, RISK/HALF/ALL/EVEN 靠左并各自配色; 计数字号缩小; 空仓时止损线自动跟随最新收盘K线的低/高价"
@@ -93,6 +94,8 @@ int     g_gapSeq = 0;
 // 前置声明 (CloseAll/CloseHalf 中会调用到后面定义的 UI 函数)
 void LayoutUI();
 void UpdateUI();
+void CreateInfoLabels();
+void UpdateClockLabels();
 
 //------------------------------ 小工具 ------------------------------//
 int UI(int px)   { return (int)MathRound(px * g_uiScale); }
@@ -107,6 +110,8 @@ string MarketName() { return g_prefix + "MARKET"; }
 string StopName()   { return g_prefix + "STOP"; }
 string CancelName() { return g_prefix + "CANCEL"; }
 string ResetName()  { return g_prefix + "RESET"; }
+string NytName()    { return g_prefix + "NYT"; }     // 纽约时间 (底部左侧)
+string CdownName()  { return g_prefix + "CDOWN"; }   // K线收盘倒计时 (底部右侧)
 
 // 颜色按透明度混入背景色 (MT5 OBJ_RECTANGLE 不支持 alpha, 用混色模拟)
 //   MQL5 的 color 内部为 0x00BBGGRR, 分量需按位取出
@@ -191,10 +196,10 @@ void UpdateServerOffset()
      }
    else
      {
-      long diff = (long)TimeCurrent() - (long)TimeGMT();
+      long diff = (long)TimeTradeServer() - (long)TimeGMT();
       g_serverGmtSec = (int)(MathRound((double)diff / 900.0) * 900);
      }
-   g_lastOffsetCalc = TimeCurrent();
+   g_lastOffsetCalc = TimeTradeServer();
   }
 
 bool InRTH(datetime serverT)
@@ -1194,6 +1199,53 @@ void CreateAllButtons()
    CreateUIButton(CancelName(),  90, "CANCEL", C'230,140,20', "撤销当前品种全部挂单");
    CreateUIButton(ResetName(),   90, "RESET",  C'60,110,190',
                   "把止损线重置到最近一根收盘K线的低/高价 (有/无持仓都生效)");
+   CreateInfoLabels();
+  }
+
+// 底部两个信息标签: 左=纽约时间, 右=当前K线收盘倒计时
+void CreateInfoLabels()
+  {
+   if(ObjectFind(0, NytName()) < 0)   ObjectCreate(0, NytName(),   OBJ_LABEL, 0, 0, 0);
+   if(ObjectFind(0, CdownName()) < 0) ObjectCreate(0, CdownName(), OBJ_LABEL, 0, 0, 0);
+
+   ObjectSetInteger(0, NytName(), OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, NytName(), OBJPROP_ANCHOR, ANCHOR_RIGHT_UPPER);   // 右对齐, 向左延伸
+   ObjectSetInteger(0, NytName(), OBJPROP_FONTSIZE, Font(9));
+   ObjectSetInteger(0, NytName(), OBJPROP_COLOR, InpTextColor);
+   ObjectSetInteger(0, NytName(), OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, NytName(), OBJPROP_HIDDEN, false);
+   ObjectSetString (0, NytName(), OBJPROP_FONT, "Arial");
+   ObjectSetString (0, NytName(), OBJPROP_TOOLTIP, "美国东部时间 (纽约, 自动处理夏令时)");
+
+   ObjectSetInteger(0, CdownName(), OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, CdownName(), OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);  // 左对齐, 向右延伸
+   ObjectSetInteger(0, CdownName(), OBJPROP_FONTSIZE, Font(9));
+   ObjectSetInteger(0, CdownName(), OBJPROP_COLOR, InpTextColor);
+   ObjectSetInteger(0, CdownName(), OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, CdownName(), OBJPROP_HIDDEN, false);
+   ObjectSetString (0, CdownName(), OBJPROP_FONT, "Arial");
+   ObjectSetString (0, CdownName(), OBJPROP_TOOLTIP, "当前K线距离收盘还有多久 (分:秒)");
+  }
+
+// 每秒刷新: 纽约时钟 + 收盘倒计时
+void UpdateClockLabels()
+  {
+   datetime srvNow = TimeTradeServer();
+   if(srvNow > 0)
+      ObjectSetString(0, NytName(), OBJPROP_TEXT,
+                      TimeToString(ToNY(srvNow), TIME_MINUTES | TIME_SECONDS));
+
+   int    secs   = PeriodSeconds(_Period);
+   datetime barOpen = iTime(_Symbol, _Period, 0);
+   if(barOpen > 0 && secs > 0)
+     {
+      int left = (int)((long)barOpen + secs - (long)srvNow);
+      if(left < 0)        left = 0;
+      if(left > secs)     left = secs;
+      int mm = left / 60;
+      int ss = left % 60;
+      ObjectSetString(0, CdownName(), OBJPROP_TEXT, StringFormat("%02d:%02d", mm, ss));
+     }
   }
 
 // 布局: 左 = RISK / HALF / ALL / EVEN, 右 = MARKET / STOP
@@ -1252,6 +1304,13 @@ void LayoutUI()
    ObjectSetInteger(0, CancelName(), OBJPROP_YDISTANCE, yb);
    ObjectSetInteger(0, ResetName(),  OBJPROP_XDISTANCE, xb + bw + bGap);
    ObjectSetInteger(0, ResetName(),  OBJPROP_YDISTANCE, yb);
+
+   // 信息标签: 左=纽约时间 (右对齐到 CANCEL 左侧), 右=收盘倒计时 (左对齐到 RESET 右侧)
+   int infoY = yb + UI(5);
+   ObjectSetInteger(0, NytName(),   OBJPROP_XDISTANCE, xb - UI(10));
+   ObjectSetInteger(0, NytName(),   OBJPROP_YDISTANCE, infoY);
+   ObjectSetInteger(0, CdownName(), OBJPROP_XDISTANCE, xb + total + UI(10));
+   ObjectSetInteger(0, CdownName(), OBJPROP_YDISTANCE, infoY);
   }
 
 // 按钮文字/颜色随方向与风险档位刷新
@@ -1368,6 +1427,8 @@ int OnInit()
    CreateAllButtons();
    LayoutUI();
    UpdateUI();
+   EventSetTimer(1);        // 秒级刷新底部时钟与收盘倒计时
+   UpdateClockLabels();
 
    g_histReady = false;
    // 数据已就绪时立即回放 (周末/收市无 tick 也能看到缺口)
@@ -1387,6 +1448,7 @@ int OnInit()
 
 void OnDeinit(const int reason)
   {
+   EventKillTimer();
    SaveSL();
    ObjectsDeleteAll(0, g_prefix);
    ChartRedraw(0);
@@ -1426,6 +1488,13 @@ void OnTick()
      }
 
    if(Side() != g_side) { UpdateUI(); LayoutUI(); }
+  }
+
+// 定时器: 每秒刷新纽约时钟 + 收盘倒计时
+void OnTimer()
+  {
+   UpdateClockLabels();
+   ChartRedraw(0);
   }
 
 void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)

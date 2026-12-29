@@ -8,13 +8,14 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.30"
+#property version   "1.31"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.31: 默认两段止盈改为 1R / 3R"
 #property description "v1.30: 底部居中新增 CANCEL (撤全部挂单) / RESET (止损线重置到最新收盘K线低/高价, 有持仓也生效)"
 #property description "v1.20: 按钮与止损线水平对齐; MARKET/STOP 靠右, RISK/HALF/ALL/EVEN 靠左并各自配色; 计数字号缩小; 空仓时止损线自动跟随最新收盘K线的低/高价"
 #property description "v1.10: K线计数与 EMA 仅统计 RTH 常规时段 (默认纽约 09:30-16:00), 自动处理美国夏令时/冬令时"
 #property description "止损线 (可拖动) + MARKET/STOP/HALF/ALL/EVEN + 风险比例 0.5/1/2/3/5%"
-#property description "止盈两段: 2R 平一半, 4R 平一半"
+#property description "止盈两段: 1R 平一半, 3R 平一半"
 
 //------------------------------ 输入参数 ------------------------------//
 input group "=== Style ==="
@@ -46,8 +47,8 @@ input int    InpLookbackBars= 1000;       // 历史回放根数 (启动时重建
 input group "=== Trade ==="
 input color  InpSLColor     = C'244,67,54';    // 止损线颜色
 input double InpRiskDefault = 0.5;             // 启动风险比例 (%)
-input double InpTP1_R       = 2.0;             // 第一段止盈 (倍 R)
-input double InpTP2_R       = 4.0;             // 第二段止盈 (倍 R)
+input double InpTP1_R       = 1.0;             // 第一段止盈 (倍 R)
+input double InpTP2_R       = 3.0;             // 第二段止盈 (倍 R)
 input int    InpLotDecimals = 2;               // 手数截断小数位
 input long   InpMagic       = 20261228;        // 魔术号
 input string InpOrderComment= "PATools";       // 订单注释
@@ -871,7 +872,7 @@ void SendStopOrder(int dir, double price, double sl, double tp, double lot)
          " SL=", DoubleToString(sl, _Digits), " TP=", DoubleToString(tp, _Digits));
   }
 
-// MARKET: 市价开两笔, TP1 = 2R 一半, TP2 = 4R 一半; SL = 止损线
+// MARKET: 市价开两笔, TP1 = 1R 一半, TP2 = 3R 一半; SL = 止损线
 void PlaceMarket()
   {
    int dir = Side();
@@ -1181,7 +1182,7 @@ bool CreateUIButton(string name, int w, string text, color bg, string tip)
 void CreateAllButtons()
   {
    CreateUIButton(MarketName(), 100, "MARKET", C'140,140,140',
-                  "市价下单: 止损=止损线, 止盈分两段 (2R 平一半 / 4R 平一半)");
+                  "市价下单: 止损=止损线, 止盈分两段 (1R 平一半 / 3R 平一半)");
    CreateUIButton(StopName(),   100, "STOP",   C'140,140,140',
                   "突破挂单: 最新已收线K线 High+1tick (多) / Low-1tick (空), SL=止损线, 两段止盈");
    CreateUIButton(RiskName(),    62, RiskText(), C'76,175,80',

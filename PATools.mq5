@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.40"
+#property version   "1.41"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.41: 修复两段止盈手数不等分 (0.1/0.2) — 改为先把手数取到偶数个 step 再对半切, 保证两段严格等量"
 #property description "v1.40: 底部按钮左侧显示纽约时间 HH:MM:SS, 右侧显示当前K线收盘倒计时 MM:SS"
 #property description "v1.31: 默认两段止盈改为 1R / 3R"
 #property description "v1.30: 底部居中新增 CANCEL (撤全部挂单) / RESET (止损线重置到最新收盘K线低/高价, 有持仓也生效)"
@@ -790,28 +791,35 @@ double CalcLot(double entry, double sl)
    return lot;
   }
 
-// 拆两段: 返回 true=拆成功 (两笔各一半), false=只能单笔 (手数太小)
+// 拆两段: 两笔必须严格等量, 且都是 step 的整数倍
+//   原实现 half = floor(lot/2/step)*step, 当 lot=0.3、step=0.1 时
+//   half = floor(1.5)*0.1 = 0.1, 剩余 0.2 → 变成 1/3 与 2/3 的"翻倍"仓位
+//   现改为: 先把总手数向下取到"偶数个 step", 再对半切, 保证 0.1/0.1 而不是 0.1/0.2
 bool SplitLot(double lot, double &lot1, double &lot2)
   {
    double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
    double vmin = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
    if(step <= 0.0) step = 0.01;
 
-   double half = MathFloor((lot / 2.0) / step + 1e-9) * step;
+   int n = (int)MathRound(lot / step);     // 总手数 = n 个 step
+   if((n % 2) != 0) n--;                   // 偶数化: 保证两段严格相等
+   if(n < 2)
+     {
+      lot1 = NormalizeDouble(lot, 8);
+      lot2 = 0.0;
+      return false;
+     }
+
+   double half = NormalizeDouble((n / 2.0) * step, 8);
    if(half < vmin)
      {
-      lot1 = lot;
+      lot1 = NormalizeDouble(lot, 8);
       lot2 = 0.0;
       return false;
      }
-   lot2 = lot - half;
-   if(lot2 < vmin)
-     {
-      lot1 = lot;
-      lot2 = 0.0;
-      return false;
-     }
+
    lot1 = half;
+   lot2 = half;                            // 不用 lot-half 相减, 避免浮点尾差
    return true;
   }
 
@@ -912,11 +920,16 @@ void PlaceMarket()
      {
       SendMarketOrder(dir, sl, tp1, lot1);
       SendMarketOrder(dir, sl, tp2, lot2);
+      Print("[PATools] 两段建仓: 1R段=", DoubleToString(lot1, InpLotDecimals), "手 TP=", DoubleToString(tp1, _Digits),
+            " | 3R段=", DoubleToString(lot2, InpLotDecimals), "手 TP=", DoubleToString(tp2, _Digits),
+            " | 合计=", DoubleToString(lot1 + lot2, InpLotDecimals),
+            "手 (风险计算手数=", DoubleToString(lot, InpLotDecimals), ")");
      }
    else
      {
       SendMarketOrder(dir, sl, tp1, lot1);
-      Print("[PATools] 手数不足以拆分两段止盈, 已单笔下单 (TP1=", DoubleToString(tp1, _Digits), ")");
+      Print("[PATools] 手数不足以等分两段, 已单笔下单 (", DoubleToString(lot1, InpLotDecimals),
+            "手, TP=1R=", DoubleToString(tp1, _Digits), ")");
      }
   }
 
@@ -973,11 +986,16 @@ void PlaceStop()
      {
       SendStopOrder(dir, entry, sl, tp1, lot1);
       SendStopOrder(dir, entry, sl, tp2, lot2);
+      Print("[PATools] 两段挂单: 1R段=", DoubleToString(lot1, InpLotDecimals), "手 TP=", DoubleToString(tp1, _Digits),
+            " | 3R段=", DoubleToString(lot2, InpLotDecimals), "手 TP=", DoubleToString(tp2, _Digits),
+            " | 合计=", DoubleToString(lot1 + lot2, InpLotDecimals),
+            "手 (风险计算手数=", DoubleToString(lot, InpLotDecimals), ")");
      }
    else
      {
       SendStopOrder(dir, entry, sl, tp1, lot1);
-      Print("[PATools] 手数不足以拆分两段止盈, 已单笔挂单 (TP1=", DoubleToString(tp1, _Digits), ")");
+      Print("[PATools] 手数不足以等分两段, 已单笔挂单 (", DoubleToString(lot1, InpLotDecimals),
+            "手, TP=1R=", DoubleToString(tp1, _Digits), ")");
      }
   }
 

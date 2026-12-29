@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.10"
+#property version   "1.20"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.20: 按钮与止损线水平对齐; MARKET/STOP 靠右, RISK/HALF/ALL/EVEN 靠左并各自配色; 计数字号缩小; 空仓时止损线自动跟随最新收盘K线的低/高价"
 #property description "v1.10: K线计数与 EMA 仅统计 RTH 常规时段 (默认纽约 09:30-16:00), 自动处理美国夏令时/冬令时"
 #property description "止损线 (可拖动) + MARKET/STOP/HALF/ALL/EVEN + 风险比例 0.5/1/2/3/5%"
 #property description "止盈两段: 2R 平一半, 4R 平一半"
@@ -86,6 +87,10 @@ struct GapRec
   };
 GapRec  g_gaps[];
 int     g_gapSeq = 0;
+
+// 前置声明 (CloseAll/CloseHalf 中会调用到后面定义的 UI 函数)
+void LayoutUI();
+void UpdateUI();
 
 //------------------------------ 小工具 ------------------------------//
 int UI(int px)   { return (int)MathRound(px * g_uiScale); }
@@ -420,7 +425,7 @@ void DrawCountLabels(int oldestShift)
         {
          ObjectSetString (0, name, OBJPROP_TEXT, IntegerToString(count));
          ObjectSetString (0, name, OBJPROP_FONT, highlight ? "Arial Bold" : "Arial");
-         ObjectSetInteger(0, name, OBJPROP_FONTSIZE, Font(highlight ? 12 : 11));
+         ObjectSetInteger(0, name, OBJPROP_FONTSIZE, Font(highlight ? 10 : 8));
          ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_UPPER);   // 文字挂在点位下方, 水平居中
          ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
          ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
@@ -674,6 +679,34 @@ int Side()
    if(g_slPrice < bid) return DIR_UP;
    if(g_slPrice > bid) return DIR_DOWN;
    return DIR_FLAT;
+  }
+
+// 当前品种是否有持仓
+bool HasPositions()
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+      if(PositionGetSymbol(i) == _Symbol) return true;
+   return false;
+  }
+
+// 空仓时: 止损线跟随最近一根已收线K线
+//   阳线 (close >= open) → 线 = 该K线最低价 (线在下方 → 做多止损)
+//   阴线 (close <  open) → 线 = 该K线最高价 (线上方 → 做空止损)
+void AutoFollowSL()
+  {
+   if(HasPositions()) return;
+   double o = iOpen (_Symbol, _Period, 1);
+   double c = iClose(_Symbol, _Period, 1);
+   double h = iHigh (_Symbol, _Period, 1);
+   double l = iLow  (_Symbol, _Period, 1);
+   if(h <= 0 || l <= 0 || c <= 0) return;
+
+   g_slPrice = NormalizeDouble((c >= o) ? l : h, _Digits);
+   if(ObjectFind(0, SLName()) >= 0)
+     {
+      ObjectSetDouble (0, SLName(), OBJPROP_PRICE, g_slPrice);
+      ObjectSetInteger(0, SLName(), OBJPROP_SELECTED, false);
+     }
   }
 
 ENUM_ORDER_TYPE_FILLING GetFillModeFor(string sym)
@@ -942,6 +975,9 @@ void CloseAllPositions()
         }
      }
    Print("[PATools] 当前品种(", _Symbol, ")清仓完成: 成功=", closed, " 失败=", failed);
+   AutoFollowSL();      // 已空仓 → 线回到最新收盘K线低/高价
+   LayoutUI();
+   UpdateUI();
   }
 
 // HALF: 每个持仓砍半平仓, 砍半后不足最小手数则整笔平
@@ -1000,6 +1036,12 @@ void CloseHalfPositions()
         }
      }
    Print("[PATools] 当前品种(", _Symbol, ")平一半: 半平=", halfClosed, " 全平=", fullClosed, " 失败=", failed);
+   if(!HasPositions())
+     {
+      AutoFollowSL();
+      LayoutUI();
+      UpdateUI();
+     }
   }
 
 // EVEN: 盈利仓位把 SL 推到入场价; 亏损仓位把 TP 拉到入场价 (价格回到入场即保本)
@@ -1098,42 +1140,56 @@ void CreateAllButtons()
                   "市价下单: 止损=止损线, 止盈分两段 (2R 平一半 / 4R 平一半)");
    CreateUIButton(StopName(),   100, "STOP",   C'140,140,140',
                   "突破挂单: 最新已收线K线 High+1tick (多) / Low-1tick (空), SL=止损线, 两段止盈");
-   CreateUIButton(RiskName(),    62, RiskText(), C'90,90,90',
+   CreateUIButton(RiskName(),    62, RiskText(), C'76,175,80',
                   "点击切换单笔风险: 0.5% → 1% → 2% → 3% → 5%");
-   CreateUIButton(HalfName(),    70, "HALF",   C'120,120,120', "平掉当前品种每个持仓的一半");
-   CreateUIButton(AllName(),     60, "ALL",    C'120,120,120', "平掉当前品种全部持仓");
-   CreateUIButton(EvenName(),    70, "EVEN",   C'120,120,120',
+   CreateUIButton(HalfName(),    70, "HALF",   C'38,120,160', "平掉当前品种每个持仓的一半");
+   CreateUIButton(AllName(),     60, "ALL",    C'190,50,45',  "平掉当前品种全部持仓");
+   CreateUIButton(EvenName(),    70, "EVEN",   C'120,85,165',
                   "推平保: 盈利仓位 SL 移到入场价; 亏损仓位 TP 移到入场价");
   }
 
-// 布局: 左下 MARKET / STOP, 右下 RISK / HALF / ALL / EVEN
+// 布局: 左 = RISK / HALF / ALL / EVEN, 右 = MARKET / STOP
+//   垂直方向与止损线同一水平 (按钮中线对齐线的 Y 像素)
 void LayoutUI()
   {
    int w = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
    int h = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
-   int y = h - UI(34);
+   int btnH = UI(24);
 
-   // 左侧
-   ObjectSetInteger(0, MarketName(), OBJPROP_XDISTANCE, UI(10));
-   ObjectSetInteger(0, MarketName(), OBJPROP_YDISTANCE, y);
-   ObjectSetInteger(0, StopName(),   OBJPROP_XDISTANCE, UI(10) + UI(104));
-   ObjectSetInteger(0, StopName(),   OBJPROP_YDISTANCE, y);
+   int px = 0, py = h / 2;
+   if(!ChartTimePriceToXY(0, 0, iTime(_Symbol, _Period, 0), g_slPrice, px, py))
+      py = h / 2;
 
-   // 右侧 (从右往左: EVEN, ALL, HALF, RISK)
-   int rightEdge = w - UI(10);
-   int xEven = rightEdge - UI(70);
-   int xAll  = xEven - UI(64);
-   int xHalf = xAll  - UI(64);
-   int xRisk = xHalf - UI(66);
+   int y = py - btnH / 2;
+   if(y < 0)        y = 0;
+   if(y > h - btnH) y = h - btnH;
 
-   ObjectSetInteger(0, EvenName(), OBJPROP_XDISTANCE, xEven);
-   ObjectSetInteger(0, EvenName(), OBJPROP_YDISTANCE, y);
-   ObjectSetInteger(0, AllName(),  OBJPROP_XDISTANCE, xAll);
-   ObjectSetInteger(0, AllName(),  OBJPROP_YDISTANCE, y);
-   ObjectSetInteger(0, HalfName(), OBJPROP_XDISTANCE, xHalf);
-   ObjectSetInteger(0, HalfName(), OBJPROP_YDISTANCE, y);
-   ObjectSetInteger(0, RiskName(), OBJPROP_XDISTANCE, xRisk);
+   int gap = UI(8);
+
+   // 左组
+   int x = UI(10);
+   ObjectSetInteger(0, RiskName(), OBJPROP_XDISTANCE, x);
    ObjectSetInteger(0, RiskName(), OBJPROP_YDISTANCE, y);
+   x += UI(62) + gap;
+
+   ObjectSetInteger(0, HalfName(), OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, HalfName(), OBJPROP_YDISTANCE, y);
+   x += UI(70) + gap;
+
+   ObjectSetInteger(0, AllName(), OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, AllName(), OBJPROP_YDISTANCE, y);
+   x += UI(60) + gap;
+
+   ObjectSetInteger(0, EvenName(), OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, EvenName(), OBJPROP_YDISTANCE, y);
+
+   // 右组 (右对齐: MARKET 在左, STOP 在右)
+   int xStop = w - UI(10) - UI(100);
+   int xMkt  = xStop - gap - UI(100);
+   ObjectSetInteger(0, MarketName(), OBJPROP_XDISTANCE, xMkt);
+   ObjectSetInteger(0, MarketName(), OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, StopName(),   OBJPROP_XDISTANCE, xStop);
+   ObjectSetInteger(0, StopName(),   OBJPROP_YDISTANCE, y);
   }
 
 // 按钮文字/颜色随方向与风险档位刷新
@@ -1153,6 +1209,16 @@ void UpdateUI()
    ObjectSetInteger(0, StopName(), OBJPROP_BGCOLOR, stpBg);
 
    ObjectSetString(0, RiskName(), OBJPROP_TEXT, RiskText());
+
+   // 风险按钮按档位配色: 0.5 绿 → 1 黄 → 2 橙 → 3 红 → 5 深红
+   color riskBg;
+   if(g_riskPercent <= 0.5)      riskBg = C'76,175,80';
+   else if(g_riskPercent <= 1.0) riskBg = C'255,193,7';
+   else if(g_riskPercent <= 2.0) riskBg = C'245,124,0';
+   else if(g_riskPercent <= 3.0) riskBg = C'230,74,25';
+   else                          riskBg = C'160,20,20';
+   ObjectSetInteger(0, RiskName(), OBJPROP_BGCOLOR, riskBg);
+   ObjectSetInteger(0, RiskName(), OBJPROP_COLOR, (g_riskPercent <= 1.0) ? clrBlack : clrWhite);
 
    ChartRedraw(0);
   }
@@ -1235,6 +1301,7 @@ int OnInit()
    ObjectsDeleteAll(0, g_prefix);   // 清理上次残留
 
    InitSLPrice();
+   AutoFollowSL();          // 空仓时对齐最近一根收盘K线的低/高价
    CreateSLLine();
    CreateAllButtons();
    LayoutUI();
@@ -1291,9 +1358,12 @@ void OnTick()
          g_lastProcessedBar = closed;
         }
       RedrawAnnotations();
+      AutoFollowSL();             // 空仓时线随最新收盘K线更新
+      LayoutUI();                 // 线与按钮重新对齐
+      UpdateUI();
      }
 
-   if(Side() != g_side) UpdateUI();
+   if(Side() != g_side) { UpdateUI(); LayoutUI(); }
   }
 
 void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
@@ -1354,6 +1424,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
            {
             g_slPrice = NormalizeDouble(p, _Digits);
             UpdateUI();
+            LayoutUI();      // 按钮跟着线走
            }
         }
       return;

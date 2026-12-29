@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.20"
+#property version   "1.30"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.30: 底部居中新增 CANCEL (撤全部挂单) / RESET (止损线重置到最新收盘K线低/高价, 有持仓也生效)"
 #property description "v1.20: 按钮与止损线水平对齐; MARKET/STOP 靠右, RISK/HALF/ALL/EVEN 靠左并各自配色; 计数字号缩小; 空仓时止损线自动跟随最新收盘K线的低/高价"
 #property description "v1.10: K线计数与 EMA 仅统计 RTH 常规时段 (默认纽约 09:30-16:00), 自动处理美国夏令时/冬令时"
 #property description "止损线 (可拖动) + MARKET/STOP/HALF/ALL/EVEN + 风险比例 0.5/1/2/3/5%"
@@ -103,6 +104,8 @@ string AllName()    { return g_prefix + "ALL"; }
 string EvenName()   { return g_prefix + "EVEN"; }
 string MarketName() { return g_prefix + "MARKET"; }
 string StopName()   { return g_prefix + "STOP"; }
+string CancelName() { return g_prefix + "CANCEL"; }
+string ResetName()  { return g_prefix + "RESET"; }
 
 // 颜色按透明度混入背景色 (MT5 OBJ_RECTANGLE 不支持 alpha, 用混色模拟)
 //   MQL5 的 color 内部为 0x00BBGGRR, 分量需按位取出
@@ -689,12 +692,11 @@ bool HasPositions()
    return false;
   }
 
-// 空仓时: 止损线跟随最近一根已收线K线
+// 把止损线强制对准最近一根已收线K线 (不看持仓)
 //   阳线 (close >= open) → 线 = 该K线最低价 (线在下方 → 做多止损)
 //   阴线 (close <  open) → 线 = 该K线最高价 (线上方 → 做空止损)
-void AutoFollowSL()
+void SnapSLToLastBar()
   {
-   if(HasPositions()) return;
    double o = iOpen (_Symbol, _Period, 1);
    double c = iClose(_Symbol, _Period, 1);
    double h = iHigh (_Symbol, _Period, 1);
@@ -707,6 +709,48 @@ void AutoFollowSL()
       ObjectSetDouble (0, SLName(), OBJPROP_PRICE, g_slPrice);
       ObjectSetInteger(0, SLName(), OBJPROP_SELECTED, false);
      }
+  }
+
+// 空仓时: 止损线自动跟随最近一根已收线K线 (有持仓时不动, 线=持仓止损位)
+void AutoFollowSL()
+  {
+   if(HasPositions()) return;
+   SnapSLToLastBar();
+  }
+
+// CANCEL: 撤销当前品种全部挂单
+void CancelAllPending()
+  {
+   int removed = 0, failed = 0;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol) continue;
+
+      MqlTradeRequest req;
+      MqlTradeResult  res;
+      ZeroMemory(req);
+      ZeroMemory(res);
+      req.action = TRADE_ACTION_REMOVE;
+      req.order  = ticket;
+
+      if(OrderSend(req, res) && (res.retcode == TRADE_RETCODE_DONE || res.retcode == TRADE_RETCODE_PLACED)) removed++;
+      else
+        {
+         failed++;
+         Print("[PATools] 撤单失败 ticket=", ticket, " retcode=", res.retcode, " ", res.comment);
+        }
+     }
+   Print("[PATools] 当前品种(", _Symbol, ")撤单完成: 成功=", removed, " 失败=", failed);
+  }
+
+// RESET: 无论有无持仓, 强制把止损线重置到最近一根收盘K线的低/高价
+void ResetSL()
+  {
+   SnapSLToLastBar();
+   LayoutUI();
+   UpdateUI();
   }
 
 ENUM_ORDER_TYPE_FILLING GetFillModeFor(string sym)
@@ -1146,6 +1190,9 @@ void CreateAllButtons()
    CreateUIButton(AllName(),     60, "ALL",    C'190,50,45',  "平掉当前品种全部持仓");
    CreateUIButton(EvenName(),    70, "EVEN",   C'120,85,165',
                   "推平保: 盈利仓位 SL 移到入场价; 亏损仓位 TP 移到入场价");
+   CreateUIButton(CancelName(),  90, "CANCEL", C'230,140,20', "撤销当前品种全部挂单");
+   CreateUIButton(ResetName(),   90, "RESET",  C'60,110,190',
+                  "把止损线重置到最近一根收盘K线的低/高价 (有/无持仓都生效)");
   }
 
 // 布局: 左 = RISK / HALF / ALL / EVEN, 右 = MARKET / STOP
@@ -1190,6 +1237,20 @@ void LayoutUI()
    ObjectSetInteger(0, MarketName(), OBJPROP_YDISTANCE, y);
    ObjectSetInteger(0, StopName(),   OBJPROP_XDISTANCE, xStop);
    ObjectSetInteger(0, StopName(),   OBJPROP_YDISTANCE, y);
+
+   // 底部居中: CANCEL / RESET
+   int bw    = UI(90);
+   int bGap  = gap;
+   int total = bw * 2 + bGap;
+   int xb    = (w - total) / 2;
+   if(xb < UI(10)) xb = UI(10);
+   int yb    = h - UI(10) - btnH;
+   if(yb < 0) yb = 0;
+
+   ObjectSetInteger(0, CancelName(), OBJPROP_XDISTANCE, xb);
+   ObjectSetInteger(0, CancelName(), OBJPROP_YDISTANCE, yb);
+   ObjectSetInteger(0, ResetName(),  OBJPROP_XDISTANCE, xb + bw + bGap);
+   ObjectSetInteger(0, ResetName(),  OBJPROP_YDISTANCE, yb);
   }
 
 // 按钮文字/颜色随方向与风险档位刷新
@@ -1410,6 +1471,20 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
          CycleRisk();
          ObjectSetInteger(0, RiskName(), OBJPROP_STATE, false);
          UpdateUI();
+         return;
+        }
+      if(sparam == CancelName())
+        {
+         CancelAllPending();
+         ObjectSetInteger(0, CancelName(), OBJPROP_STATE, false);
+         ChartRedraw(0);
+         return;
+        }
+      if(sparam == ResetName())
+        {
+         ResetSL();
+         ObjectSetInteger(0, ResetName(), OBJPROP_STATE, false);
+         ChartRedraw(0);
          return;
         }
       return;

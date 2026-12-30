@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.41"
+#property version   "1.50"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.50: 底部新增 RTH/ETH 按钮 — 切换 EMA 显示 RTH 版 (仅常规时段推进, 默认) 或标准全时段版"
 #property description "v1.41: 修复两段止盈手数不等分 (0.1/0.2) — 改为先把手数取到偶数个 step 再对半切, 保证两段严格等量"
 #property description "v1.40: 底部按钮左侧显示纽约时间 HH:MM:SS, 右侧显示当前K线收盘倒计时 MM:SS"
 #property description "v1.31: 默认两段止盈改为 1R / 3R"
@@ -113,6 +114,7 @@ string CancelName() { return g_prefix + "CANCEL"; }
 string ResetName()  { return g_prefix + "RESET"; }
 string NytName()    { return g_prefix + "NYT"; }     // 纽约时间 (底部左侧)
 string CdownName()  { return g_prefix + "CDOWN"; }   // K线收盘倒计时 (底部右侧)
+string EmaBtnName() { return g_prefix + "EMAMODE"; } // EMA 模式切换 (RTH / ETH)
 
 // 颜色按透明度混入背景色 (MT5 OBJ_RECTANGLE 不支持 alpha, 用混色模拟)
 //   MQL5 的 color 内部为 0x00BBGGRR, 分量需按位取出
@@ -264,13 +266,16 @@ int DayCount(int shift)
   }
 
 // EMA 值缓存 (索引 = shift)
-double   g_emaVal[];
+double   g_emaVal[];              // RTH 模式 EMA (只用 RTH 收盘价推进)
+double   g_emaFull[];             // 全时段标准 EMA (每根K线都推进)
 bool     g_emaRth[];              // 该K线是否属于 RTH (决定是否画该段)
+int      g_emaMode  = 0;          // 0=RTH 显示 RTH-EMA, 1=ETH 显示全时段 EMA
 int      g_emaOldest = 0;
 bool     g_emaReady  = false;
 
-// 计算 [0, oldestShift] 的 EMA, 结果写入 g_emaVal
-//   RTH 模式下只用 RTH 时段的收盘价推进 EMA, 非 RTH 时段保持上一值
+// 计算 [0, oldestShift] 的两套 EMA
+//   g_emaVal  : 只用 RTH 收盘价推进, 非 RTH 保持上一值 (RTH 模式显示)
+//   g_emaFull : 每根K线都推进 (标准全时段 EMA, ETH 模式显示)
 void ComputeEMA(int oldestShift)
   {
    g_emaReady = false;
@@ -278,7 +283,7 @@ void ComputeEMA(int oldestShift)
    int warm = InpEmaLen * 4;
    int startShift = oldestShift + warm;
 
-   // 种子 = 从 startShift 往回找 emaLen 根 (RTH 模式下只取 RTH 根) 的收盘均值
+   // 种子1: RTH (只取 RTH 根)
    double seed = 0.0;
    int    n    = 0;
    for(int i = startShift; i < startShift + InpEmaLen * 20 && i > 0 && n < InpEmaLen; i++)
@@ -291,15 +296,30 @@ void ComputeEMA(int oldestShift)
       seed += c;
       n++;
      }
+
+   // 种子2: 全时段 (不过滤, 标准 EMA)
+   double seedF = 0.0;
+   int    nF    = 0;
+   for(int i = startShift; i < startShift + InpEmaLen && i >= 0; i++)
+     {
+      double c = iClose(_Symbol, _Period, i);
+      if(c <= 0) continue;
+      seedF += c;
+      nF++;
+     }
+
    if(n == 0) return;
 
-   ArrayResize(g_emaVal, oldestShift + 1);
-   ArrayResize(g_emaRth, oldestShift + 1);
-   ArrayInitialize(g_emaVal, 0.0);
-   ArrayInitialize(g_emaRth, 0);
+   ArrayResize(g_emaVal,  oldestShift + 1);
+   ArrayResize(g_emaFull, oldestShift + 1);
+   ArrayResize(g_emaRth,  oldestShift + 1);
+   ArrayInitialize(g_emaVal,  0.0);
+   ArrayInitialize(g_emaFull, 0.0);
+   ArrayInitialize(g_emaRth,  0);
 
-   double val = seed / n;
-   double k   = 2.0 / (InpEmaLen + 1.0);
+   double val  = seed / n;
+   double valF = (nF > 0) ? seedF / nF : seed / n;
+   double k    = 2.0 / (InpEmaLen + 1.0);
    int    from = startShift - InpEmaLen + 1;
    if(from < 0) from = 0;
 
@@ -308,11 +328,16 @@ void ComputeEMA(int oldestShift)
       datetime ti = iTime(_Symbol, _Period, i);
       bool     rth = InRTH(ti);
       double   c   = iClose(_Symbol, _Period, i);
-      if(c > 0 && rth) val = c * k + val * (1.0 - k);   // 只在 RTH 时段推进
+      if(c > 0)
+        {
+         if(rth) val = c * k + val * (1.0 - k);       // RTH-EMA: 只在 RTH 推进
+         valF = c * k + valF * (1.0 - k);             // 全时段 EMA: 每根都推进
+        }
       if(i <= oldestShift)
         {
-         g_emaVal[i] = val;
-         g_emaRth[i] = rth;
+         g_emaVal[i]  = val;
+         g_emaFull[i] = valF;
+         g_emaRth[i]  = rth;
         }
      }
    g_emaOldest = oldestShift;
@@ -329,18 +354,32 @@ void DrawEMA(int oldestShift)
      }
    if(!g_emaReady) return;
 
-   int size = ArraySize(g_emaVal);
+   bool useFull = (g_emaMode == 1);
+   int  size    = useFull ? ArraySize(g_emaFull) : ArraySize(g_emaVal);
    if(size < 2 || ArraySize(g_emaRth) < 2) return;
 
-   // 用最近两根 RTH 的 EMA 值判定斜率 (非 RTH 段的 EMA 是"保持值", 不能用于判斜率)
+   double src[];
+   ArrayResize(src, size);
+   if(useFull) ArrayCopy(src, g_emaFull, 0, 0, size);
+   else        ArrayCopy(src, g_emaVal,  0, 0, size);
+
+   // 斜率判定: ETH 模式取最近两根; RTH 模式取最近两根 RTH 的 EMA 值
+   // (RTH 模式下非 RTH 段是"保持值", 不能用于判斜率)
    double v0 = 0.0, v1 = 0.0;
    int    found = 0;
-   for(int i = 0; i < size && found < 2; i++)
+   if(useFull)
      {
-      if(!g_emaRth[i]) continue;
-      if(found == 0) v0 = g_emaVal[i];
-      else           v1 = g_emaVal[i];
-      found++;
+      if(size >= 2 && src[0] > 0 && src[1] > 0) { v0 = src[0]; v1 = src[1]; found = 2; }
+     }
+   else
+     {
+      for(int i = 0; i < size && found < 2; i++)
+        {
+         if(!g_emaRth[i]) continue;
+         if(found == 0) v0 = src[i];
+         else           v1 = src[i];
+         found++;
+        }
      }
    bool  rising = (found == 2) ? (v0 > v1) : true;
    color clr    = rising ? InpEmaUpColor : InpEmaDnColor;
@@ -349,11 +388,11 @@ void DrawEMA(int oldestShift)
    for(int i = oldestShift - 1; i >= 0; i--)     // 老 → 新
      {
       if(i + 1 >= size) continue;
-      if(!g_emaRth[i] || !g_emaRth[i + 1]) continue;   // 只画 RTH 内的段, 非 RTH 断开
+      if(!useFull && (!g_emaRth[i] || !g_emaRth[i + 1])) continue;   // RTH 模式: 非 RTH 断开
       datetime t1 = iTime(_Symbol, _Period, i + 1);
       datetime t2 = iTime(_Symbol, _Period, i);
-      double   p1 = g_emaVal[i + 1];
-      double   p2 = g_emaVal[i];
+      double   p1 = src[i + 1];
+      double   p2 = src[i];
       if(t1 == 0 || t2 == 0 || p1 <= 0 || p2 <= 0) continue;
 
       string name = g_prefix + "EMA_" + IntegerToString(segCount);
@@ -1217,6 +1256,8 @@ void CreateAllButtons()
    CreateUIButton(CancelName(),  90, "CANCEL", C'230,140,20', "撤销当前品种全部挂单");
    CreateUIButton(ResetName(),   90, "RESET",  C'60,110,190',
                   "把止损线重置到最近一根收盘K线的低/高价 (有/无持仓都生效)");
+   CreateUIButton(EmaBtnName(),  60, "RTH",    C'0,121,107',
+                  "切换 EMA 模式: RTH = 仅常规时段推进 (默认) / ETH = 标准全时段 EMA");
    CreateInfoLabels();
   }
 
@@ -1309,26 +1350,41 @@ void LayoutUI()
    ObjectSetInteger(0, StopName(),   OBJPROP_XDISTANCE, xStop);
    ObjectSetInteger(0, StopName(),   OBJPROP_YDISTANCE, y);
 
-   // 底部居中: CANCEL / RESET
+   // 底部居中: [RTH] [CANCEL] [RESET]
    int bw    = UI(90);
+   int ew    = UI(60);
    int bGap  = gap;
-   int total = bw * 2 + bGap;
+   int total = ew + bGap + bw * 2 + bGap;
    int xb    = (w - total) / 2;
    if(xb < UI(10)) xb = UI(10);
    int yb    = h - UI(10) - btnH;
    if(yb < 0) yb = 0;
 
-   ObjectSetInteger(0, CancelName(), OBJPROP_XDISTANCE, xb);
+   ObjectSetInteger(0, EmaBtnName(), OBJPROP_XDISTANCE, xb);
+   ObjectSetInteger(0, EmaBtnName(), OBJPROP_YDISTANCE, yb);
+   int xc = xb + ew + bGap;
+   ObjectSetInteger(0, CancelName(), OBJPROP_XDISTANCE, xc);
    ObjectSetInteger(0, CancelName(), OBJPROP_YDISTANCE, yb);
-   ObjectSetInteger(0, ResetName(),  OBJPROP_XDISTANCE, xb + bw + bGap);
+   ObjectSetInteger(0, ResetName(),  OBJPROP_XDISTANCE, xc + bw + bGap);
    ObjectSetInteger(0, ResetName(),  OBJPROP_YDISTANCE, yb);
 
-   // 信息标签: 左=纽约时间 (右对齐到 CANCEL 左侧), 右=收盘倒计时 (左对齐到 RESET 右侧)
+   // 信息标签: 左=纽约时间 (右对齐到 RTH 按钮左侧), 右=收盘倒计时 (左对齐到 RESET 右侧)
    int infoY = yb + UI(5);
    ObjectSetInteger(0, NytName(),   OBJPROP_XDISTANCE, xb - UI(10));
    ObjectSetInteger(0, NytName(),   OBJPROP_YDISTANCE, infoY);
    ObjectSetInteger(0, CdownName(), OBJPROP_XDISTANCE, xb + total + UI(10));
    ObjectSetInteger(0, CdownName(), OBJPROP_YDISTANCE, infoY);
+  }
+
+// 切换 EMA 显示模式: RTH (仅常规时段推进) / ETH (标准全时段)
+void ToggleEmaMode()
+  {
+   g_emaMode = (g_emaMode == 0) ? 1 : 0;
+   GlobalVariableSet(g_prefix + "emamode", (double)g_emaMode);
+   DrawEMA(g_emaOldest);
+   UpdateUI();
+   ChartRedraw(0);
+   Print("[PATools] EMA 模式切换为: ", (g_emaMode == 0) ? "RTH (仅常规时段)" : "ETH (全时段)");
   }
 
 // 按钮文字/颜色随方向与风险档位刷新
@@ -1358,6 +1414,11 @@ void UpdateUI()
    else                          riskBg = C'160,20,20';
    ObjectSetInteger(0, RiskName(), OBJPROP_BGCOLOR, riskBg);
    ObjectSetInteger(0, RiskName(), OBJPROP_COLOR, (g_riskPercent <= 1.0) ? clrBlack : clrWhite);
+
+   // EMA 模式按钮: RTH (青绿) / ETH (蓝灰)
+   ObjectSetString (0, EmaBtnName(), OBJPROP_TEXT, (g_emaMode == 0) ? "RTH" : "ETH");
+   ObjectSetInteger(0, EmaBtnName(), OBJPROP_BGCOLOR,
+                    (g_emaMode == 0) ? C'0,121,107' : C'84,110,122');
 
    ChartRedraw(0);
   }
@@ -1414,6 +1475,11 @@ int OnInit()
    if(g_uiScale > 3.0) g_uiScale = 3.0;
 
    g_prefix = "PA_" + _Symbol + "_" + IntegerToString((int)Period()) + "_";
+
+   // EMA 显示模式: 0=RTH (默认), 1=ETH; 记忆上次选择
+   g_emaMode = 0;
+   if(GlobalVariableCheck(g_prefix + "emamode"))
+      g_emaMode = (GlobalVariableGet(g_prefix + "emamode") > 0.5) ? 1 : 0;
 
    // RTH 参数解析
    int rs = ParseHHMM(InpRthStart);
@@ -1573,6 +1639,12 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
          ResetSL();
          ObjectSetInteger(0, ResetName(), OBJPROP_STATE, false);
          ChartRedraw(0);
+         return;
+        }
+      if(sparam == EmaBtnName())
+        {
+         ToggleEmaMode();
+         ObjectSetInteger(0, EmaBtnName(), OBJPROP_STATE, false);
          return;
         }
       return;

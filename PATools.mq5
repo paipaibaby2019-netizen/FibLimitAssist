@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.51"
+#property version   "1.52"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.52: RESET 改为对准正在进行的那根K线的低/高价 (空仓自动跟随仍用已收线K线)"
 #property description "v1.51: 默认两段止盈改为 1R 平一半 / 2R 平一半"
 #property description "v1.50: 底部新增 RTH/ETH 按钮 — 切换 EMA 显示 RTH 版 (仅常规时段推进, 默认) 或标准全时段版"
 #property description "v1.41: 修复两段止盈手数不等分 (0.1/0.2) — 改为先把手数取到偶数个 step 再对半切, 保证两段严格等量"
@@ -739,15 +740,15 @@ bool HasPositions()
    return false;
   }
 
-// 把止损线强制对准最近一根已收线K线 (不看持仓)
+// 把止损线对准指定K线 (shift=1 已收线, shift=0 正在进行的K线)
 //   阳线 (close >= open) → 线 = 该K线最低价 (线在下方 → 做多止损)
 //   阴线 (close <  open) → 线 = 该K线最高价 (线上方 → 做空止损)
-void SnapSLToLastBar()
+void SnapSLToBar(int shift)
   {
-   double o = iOpen (_Symbol, _Period, 1);
-   double c = iClose(_Symbol, _Period, 1);
-   double h = iHigh (_Symbol, _Period, 1);
-   double l = iLow  (_Symbol, _Period, 1);
+   double o = iOpen (_Symbol, _Period, shift);
+   double c = iClose(_Symbol, _Period, shift);
+   double h = iHigh (_Symbol, _Period, shift);
+   double l = iLow  (_Symbol, _Period, shift);
    if(h <= 0 || l <= 0 || c <= 0) return;
 
    g_slPrice = NormalizeDouble((c >= o) ? l : h, _Digits);
@@ -757,6 +758,8 @@ void SnapSLToLastBar()
       ObjectSetInteger(0, SLName(), OBJPROP_SELECTED, false);
      }
   }
+
+void SnapSLToLastBar() { SnapSLToBar(1); }
 
 // 空仓时: 止损线自动跟随最近一根已收线K线 (有持仓时不动, 线=持仓止损位)
 void AutoFollowSL()
@@ -792,10 +795,10 @@ void CancelAllPending()
    Print("[PATools] 当前品种(", _Symbol, ")撤单完成: 成功=", removed, " 失败=", failed);
   }
 
-// RESET: 无论有无持仓, 强制把止损线重置到最近一根收盘K线的低/高价
+// RESET: 无论有无持仓, 强制把止损线重置到"正在进行的那根K线"的低/高价
 void ResetSL()
   {
-   SnapSLToLastBar();
+   SnapSLToBar(0);
    LayoutUI();
    UpdateUI();
   }
@@ -1256,7 +1259,7 @@ void CreateAllButtons()
                   "推平保: 盈利仓位 SL 移到入场价; 亏损仓位 TP 移到入场价");
    CreateUIButton(CancelName(),  90, "CANCEL", C'230,140,20', "撤销当前品种全部挂单");
    CreateUIButton(ResetName(),   90, "RESET",  C'60,110,190',
-                  "把止损线重置到最近一根收盘K线的低/高价 (有/无持仓都生效)");
+                  "把止损线重置到正在进行的那根K线的低/高价 (有/无持仓都生效)");
    CreateUIButton(EmaBtnName(),  60, "RTH",    C'0,121,107',
                   "切换 EMA 模式: RTH = 仅常规时段推进 (默认) / ETH = 标准全时段 EMA");
    CreateInfoLabels();

@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.52"
+#property version   "1.60"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.60: 止损线中部新增 ▲/▼ 微调按钮 (每次移动上一根K线振幅)"
 #property description "v1.52: RESET 改为对准正在进行的那根K线的低/高价 (空仓自动跟随仍用已收线K线)"
 #property description "v1.51: 默认两段止盈改为 1R 平一半 / 2R 平一半"
 #property description "v1.50: 底部新增 RTH/ETH 按钮 — 切换 EMA 显示 RTH 版 (仅常规时段推进, 默认) 或标准全时段版"
@@ -117,6 +118,8 @@ string ResetName()  { return g_prefix + "RESET"; }
 string NytName()    { return g_prefix + "NYT"; }     // 纽约时间 (底部左侧)
 string CdownName()  { return g_prefix + "CDOWN"; }   // K线收盘倒计时 (底部右侧)
 string EmaBtnName() { return g_prefix + "EMAMODE"; } // EMA 模式切换 (RTH / ETH)
+string UpName()     { return g_prefix + "SLUP"; }    // 止损线上移一格
+string DownName()   { return g_prefix + "SLDN"; }    // 止损线下移一格
 
 // 颜色按透明度混入背景色 (MT5 OBJ_RECTANGLE 不支持 alpha, 用混色模拟)
 //   MQL5 的 color 内部为 0x00BBGGRR, 分量需按位取出
@@ -803,6 +806,44 @@ void ResetSL()
    UpdateUI();
   }
 
+// 止损线微调: dir=+1 上移, -1 下移; 步长 = 上一根已收线K线的振幅 (high-low)
+void MoveSLOneBar(int dir)
+  {
+   double h = iHigh(_Symbol, _Period, 1);
+   double l = iLow (_Symbol, _Period, 1);
+   double step = h - l;
+   if(step <= 0.0)                      // 极端情况 (数据缺失/一字线) 退化为当前K线振幅
+     {
+      h = iHigh(_Symbol, _Period, 0);
+      l = iLow (_Symbol, _Period, 0);
+      step = h - l;
+     }
+   if(step <= 0.0)
+     {
+      Print("[PATools] 无法取得K线振幅, 止损线未移动");
+      return;
+     }
+
+   double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tick <= 0.0) tick = _Point;
+
+   double p = g_slPrice + dir * step;
+   p = MathRound(p / tick) * tick;      // 对齐 tick, 保证是合法报价
+   if(p < tick) p = tick;
+   g_slPrice = NormalizeDouble(p, _Digits);
+
+   if(ObjectFind(0, SLName()) >= 0)
+     {
+      ObjectSetDouble (0, SLName(), OBJPROP_PRICE, g_slPrice);
+      ObjectSetInteger(0, SLName(), OBJPROP_SELECTED, false);
+     }
+   LayoutUI();
+   UpdateUI();
+   Print("[PATools] 止损线微调: 方向=", (dir > 0 ? "上" : "下"),
+         " 步长=", DoubleToString(step, _Digits),
+         " 新位置=", DoubleToString(g_slPrice, _Digits));
+  }
+
 ENUM_ORDER_TYPE_FILLING GetFillModeFor(string sym)
   {
    long mode = SymbolInfoInteger(sym, SYMBOL_FILLING_MODE);
@@ -1262,6 +1303,10 @@ void CreateAllButtons()
                   "把止损线重置到正在进行的那根K线的低/高价 (有/无持仓都生效)");
    CreateUIButton(EmaBtnName(),  60, "RTH",    C'0,121,107',
                   "切换 EMA 模式: RTH = 仅常规时段推进 (默认) / ETH = 标准全时段 EMA");
+   CreateUIButton(UpName(),      34, "▲",      C'90,96,104',
+                  "止损线上移一根K线的振幅 (上一根已收线K线 high-low)");
+   CreateUIButton(DownName(),    34, "▼",      C'90,96,104',
+                  "止损线下移一根K线的振幅 (上一根已收线K线 high-low)");
    CreateInfoLabels();
   }
 
@@ -1353,6 +1398,20 @@ void LayoutUI()
    ObjectSetInteger(0, MarketName(), OBJPROP_YDISTANCE, y);
    ObjectSetInteger(0, StopName(),   OBJPROP_XDISTANCE, xStop);
    ObjectSetInteger(0, StopName(),   OBJPROP_YDISTANCE, y);
+
+   // 中间: 止损线微调 [▲][▼], 每次移动一根K线振幅
+   int mw     = UI(34);
+   int mTot   = mw * 2 + gap;
+   int xm     = (w - mTot) / 2;
+   if(xm < UI(10)) xm = UI(10);
+   int yLimit = h - UI(10) - btnH - gap - btnH;   // 避让底部行
+   if(yLimit < 0) yLimit = 0;
+   int yMid   = y;
+   if(yMid > yLimit) yMid = yLimit;
+   ObjectSetInteger(0, UpName(),   OBJPROP_XDISTANCE, xm);
+   ObjectSetInteger(0, UpName(),   OBJPROP_YDISTANCE, yMid);
+   ObjectSetInteger(0, DownName(), OBJPROP_XDISTANCE, xm + mw + gap);
+   ObjectSetInteger(0, DownName(), OBJPROP_YDISTANCE, yMid);
 
    // 底部居中: [RTH] [CANCEL] [RESET]
    int bw    = UI(90);
@@ -1649,6 +1708,18 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
         {
          ToggleEmaMode();
          ObjectSetInteger(0, EmaBtnName(), OBJPROP_STATE, false);
+         return;
+        }
+      if(sparam == UpName())
+        {
+         MoveSLOneBar(+1);
+         ObjectSetInteger(0, UpName(), OBJPROP_STATE, false);
+         return;
+        }
+      if(sparam == DownName())
+        {
+         MoveSLOneBar(-1);
+         ObjectSetInteger(0, DownName(), OBJPROP_STATE, false);
          return;
         }
       return;

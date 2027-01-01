@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.92"
+#property version   "1.93"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.93: STOP 支持点差补偿 (InpStopSpreadCompTicks) 与点差上限过滤 (InpMaxSpreadTicks)"
 #property description "v1.92: LOCK/UNLOCK 按钮再加宽 10% (96→106px)"
 #property description "v1.91: LOCK/UNLOCK 按钮加宽到 96px, 修复 UNLOCK 首字母被裁切"
 #property description "v1.90: 三个下单按钮统一用 STP 配色; 底部新增 LOCK/UNLOCK 控制止损线是否跟随最新收盘K线 (默认 UNLOCK)"
@@ -63,6 +64,8 @@ input double InpTP1_R       = 2.0;             // 第一段止盈 (倍 R)
 input double InpTP2_R       = 3.0;             // 第二段止盈 (倍 R)
 input int    InpLotDecimals = 2;               // 手数截断小数位
 input int    InpLimitOffsetTicks = 0;          // 限价单挂单偏移 (tick, 0=买用Bid/卖用Ask)
+input int    InpStopSpreadCompTicks = 0;       // BUY STOP 额外上移 tick 数 (补偿点差, 0=不补偿)
+input int    InpMaxSpreadTicks      = 0;       // 点差超过该 tick 数时拒绝挂 STOP (0=不检查)
 input long   InpMagic       = 20261228;        // 魔术号
 input string InpOrderComment= "PATools";       // 订单注释
 
@@ -1171,6 +1174,8 @@ void PlaceMarket()
   }
 
 // STOP: 最新已收线K线 High/Low ± 1 tick 挂突破单, 同样两段止盈
+//   买单触发基准是 Ask, 点差会让它比图上的 Bid 提前触碰挂单价
+//   → 用 InpStopSpreadCompTicks 把挂单价再上移 N 个 tick 补偿点差
 void PlaceStop()
   {
    int dir = Side();
@@ -1188,11 +1193,28 @@ void PlaceStop()
       return;
      }
 
-   double entry = (dir == DIR_UP) ? NormalizeDouble(lastHigh + _Point, _Digits)
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tick <= 0.0) tick = _Point;
+
+   // 点差过滤: 点差异常时不挂单, 避免用错误的补偿值入场
+   if(InpMaxSpreadTicks > 0)
+     {
+      double spreadTicks = (ask - bid) / tick;
+      if(spreadTicks > (double)InpMaxSpreadTicks)
+        {
+         Alert("[PATools] 当前点差 ", DoubleToString(spreadTicks, 1), " tick 超过上限 ",
+               IntegerToString(InpMaxSpreadTicks), ", 拒绝挂单");
+         return;
+        }
+     }
+
+   // 买单: 额外上移补偿点差 (卖单触发基准本来就是 Bid, 与图表一致, 不补)
+   double comp  = (dir == DIR_UP) ? InpStopSpreadCompTicks * tick : 0.0;
+   double entry = (dir == DIR_UP) ? NormalizeDouble(lastHigh + _Point + comp, _Digits)
                                   : NormalizeDouble(lastLow  - _Point, _Digits);
    double sl    = g_slPrice;
-   double ask   = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double bid   = SymbolInfoDouble(_Symbol, SYMBOL_BID);
 
    if(dir == DIR_UP)
      {

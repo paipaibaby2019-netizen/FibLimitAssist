@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.70"
+#property version   "1.80"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.80: 新增 LMT 按钮 (左于 MARKET) — 按当前价挂限价单消除滑点; 有挂单时止损线停止自动跟随"
 #property description "v1.70: 止盈改为 2R/3R 各一半; 浮盈达 1R 自动推平保 (底部 AUTO 按钮可关闭, 状态记忆)"
 #property description "v1.60: 止损线中部新增 ▲/▼ 微调按钮 (每次移动上一根K线振幅)"
 #property description "v1.52: RESET 改为对准正在进行的那根K线的低/高价 (空仓自动跟随仍用已收线K线)"
@@ -57,6 +58,7 @@ input double InpRiskDefault = 0.5;             // 启动风险比例 (%)
 input double InpTP1_R       = 2.0;             // 第一段止盈 (倍 R)
 input double InpTP2_R       = 3.0;             // 第二段止盈 (倍 R)
 input int    InpLotDecimals = 2;               // 手数截断小数位
+input int    InpLimitOffsetTicks = 0;          // 限价单挂单偏移 (tick, 0=买用Bid/卖用Ask)
 input long   InpMagic       = 20261228;        // 魔术号
 input string InpOrderComment= "PATools";       // 订单注释
 
@@ -123,6 +125,7 @@ string EmaBtnName() { return g_prefix + "EMAMODE"; } // EMA 模式切换 (RTH / 
 string UpName()     { return g_prefix + "SLUP"; }    // 止损线上移一格
 string DownName()   { return g_prefix + "SLDN"; }    // 止损线下移一格
 string AutoName()   { return g_prefix + "AUTOBE"; }  // 自动推平保开关
+string LimitName()  { return g_prefix + "LIMIT"; }   // 限价单 (回踩) 按钮
 
 // 颜色按透明度混入背景色 (MT5 OBJ_RECTANGLE 不支持 alpha, 用混色模拟)
 //   MQL5 的 color 内部为 0x00BBGGRR, 分量需按位取出
@@ -767,10 +770,24 @@ void SnapSLToBar(int shift)
 
 void SnapSLToLastBar() { SnapSLToBar(1); }
 
-// 空仓时: 止损线自动跟随最近一根已收线K线 (有持仓时不动, 线=持仓止损位)
+// 当前品种是否有挂单
+bool HasPendingOrders()
+  {
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      ulong t = OrderGetTicket(i);
+      if(t == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) == _Symbol) return true;
+     }
+   return false;
+  }
+
+// 空仓且无挂单时: 止损线自动跟随最近一根已收线K线
+//   有持仓 → 线=持仓止损位; 有挂单 → 线是挂单的止损基准, 都不能动
 void AutoFollowSL()
   {
    if(HasPositions()) return;
+   if(HasPendingOrders()) return;
    SnapSLToLastBar();
   }
 
@@ -1067,6 +1084,37 @@ void SendStopOrder(int dir, double price, double sl, double tp, double lot)
          " SL=", DoubleToString(sl, _Digits), " TP=", DoubleToString(tp, _Digits));
   }
 
+void SendLimitOrder(int dir, double price, double sl, double tp, double lot)
+  {
+   MqlTradeRequest req;
+   MqlTradeResult  res;
+   ZeroMemory(req);
+   ZeroMemory(res);
+
+   req.action       = TRADE_ACTION_PENDING;
+   req.symbol       = _Symbol;
+   req.magic        = InpMagic;
+   req.volume       = lot;
+   req.price        = NormalizeDouble(price, _Digits);
+   req.sl           = NormalizeDouble(sl, _Digits);
+   req.tp           = NormalizeDouble(tp, _Digits);
+   req.deviation    = 20;
+   req.type         = (dir == DIR_UP) ? ORDER_TYPE_BUY_LIMIT : ORDER_TYPE_SELL_LIMIT;
+   req.type_filling = GetFillMode();
+   req.type_time    = ORDER_TIME_GTC;
+   req.comment      = InpOrderComment;
+
+   if(!OrderSend(req, res) || (res.retcode != TRADE_RETCODE_DONE && res.retcode != TRADE_RETCODE_PLACED))
+     {
+      Alert("[PATools] 限价单挂失败 retcode=", res.retcode, " ", res.comment);
+      return;
+     }
+   Print("[PATools] 限价单挂成功 ticket=", res.order, " ", (dir == DIR_UP ? "BUY" : "SELL"), " LIMIT",
+         " vol=", DoubleToString(lot, InpLotDecimals),
+         " entry=", DoubleToString(price, _Digits),
+         " SL=", DoubleToString(sl, _Digits), " TP=", DoubleToString(tp, _Digits));
+  }
+
 // MARKET: 市价开两笔, TP1 = 2R 一半, TP2 = 3R 一半; SL = 止损线
 void PlaceMarket()
   {
@@ -1177,7 +1225,81 @@ void PlaceStop()
      {
       SendStopOrder(dir, entry, sl, tp1, lot1);
       Print("[PATools] 手数不足以等分两段, 已单笔挂单 (", DoubleToString(lot1, InpLotDecimals),
-            "手, TP=1R=", DoubleToString(tp1, _Digits), ")");
+            "手, TP=", DoubleToString(tp1, _Digits), ")");
+     }
+  }
+
+// LMT: 按当前价挂限价单 (买=Bid−偏移, 卖=Ask+偏移), 消除市价滑点; 同样两段止盈
+void PlaceLimit()
+  {
+   int dir = Side();
+   if(dir == DIR_FLAT)
+     {
+      Alert("[PATools] 止损线未设置或与现价重合, 无法判定方向");
+      return;
+     }
+
+   double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tick <= 0.0) tick = _Point;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   if(bid <= 0.0 || ask <= 0.0) { Alert("[PATools] 现价无效"); return; }
+
+   double off   = InpLimitOffsetTicks * tick;
+   double price = (dir == DIR_UP) ? (bid - off) : (ask + off);
+   price = NormalizeDouble(price, _Digits);
+   double sl = g_slPrice;
+
+   if(dir == DIR_UP   && sl >= price) { Alert("[PATools] 做多要求止损线低于限价"); return; }
+   if(dir == DIR_DOWN && sl <= price) { Alert("[PATools] 做空要求止损线高于限价"); return; }
+
+   // 券商最小挂单距离: 买限价须低于 Ask, 卖限价须高于 Bid, 且距离不小于 STOPS_LEVEL
+   long   stopsLvl = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   double minDist  = (double)stopsLvl * tick;
+   if(dir == DIR_UP && (ask - price) < minDist)
+     {
+      Alert("[PATools] 限价距 Ask 仅 ", DoubleToString(ask - price, _Digits),
+            ", 小于最小挂单距离 ", DoubleToString(minDist, _Digits),
+            ", 请把 InpLimitOffsetTicks 调大");
+      return;
+     }
+   if(dir == DIR_DOWN && (price - bid) < minDist)
+     {
+      Alert("[PATools] 限价距 Bid 仅 ", DoubleToString(price - bid, _Digits),
+            ", 小于最小挂单距离 ", DoubleToString(minDist, _Digits),
+            ", 请把 InpLimitOffsetTicks 调大");
+      return;
+     }
+
+   double r   = MathAbs(price - sl);
+   double tp1 = (dir == DIR_UP) ? price + InpTP1_R * r : price - InpTP1_R * r;
+   double tp2 = (dir == DIR_UP) ? price + InpTP2_R * r : price - InpTP2_R * r;
+
+   double lot  = CalcLot(price, sl);
+   double vmin = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   if(lot < vmin)
+     {
+      Alert("[PATools] 计算手数 ", DoubleToString(lot, InpLotDecimals),
+            " 小于最小手数 ", DoubleToString(vmin, InpLotDecimals), ", 拒绝挂单");
+      return;
+     }
+
+   double lot1, lot2;
+   if(SplitLot(lot, lot1, lot2))
+     {
+      SendLimitOrder(dir, price, sl, tp1, lot1);
+      SendLimitOrder(dir, price, sl, tp2, lot2);
+      Print("[PATools] 两段限价单: 首段=", DoubleToString(lot1, InpLotDecimals), "手 TP=", DoubleToString(tp1, _Digits),
+            " | 次段=", DoubleToString(lot2, InpLotDecimals), "手 TP=", DoubleToString(tp2, _Digits),
+            " | 价格=", DoubleToString(price, _Digits),
+            " | 合计=", DoubleToString(lot1 + lot2, InpLotDecimals),
+            "手 (风险计算手数=", DoubleToString(lot, InpLotDecimals), ")");
+     }
+   else
+     {
+      SendLimitOrder(dir, price, sl, tp1, lot1);
+      Print("[PATools] 手数不足以等分两段, 已单笔挂单 (", DoubleToString(lot1, InpLotDecimals),
+            "手, TP=", DoubleToString(tp1, _Digits), ")");
      }
   }
 
@@ -1390,6 +1512,8 @@ void CreateAllButtons()
                   "市价下单: 止损=止损线, 止盈分两段 (2R 平一半 / 3R 平一半)");
    CreateUIButton(StopName(),   100, "STOP",   C'140,140,140',
                   "突破挂单: 最新已收线K线 High+1tick (多) / Low-1tick (空), SL=止损线, 两段止盈");
+   CreateUIButton(LimitName(),  100, "LMT",    C'140,140,140',
+                  "限价挂单 (回踩接货): 买=Bid、卖=Ask (可加 InpLimitOffsetTicks 偏移), SL=止损线, 两段止盈");
    CreateUIButton(RiskName(),    62, RiskText(), C'76,175,80',
                   "点击切换单笔风险: 0.5% → 1% → 2% → 3% → 5%");
    CreateUIButton(HalfName(),    70, "HALF",   C'38,120,160', "平掉当前品种每个持仓的一半");
@@ -1494,6 +1618,9 @@ void LayoutUI()
    // 右组 (右对齐: MARKET 在左, STOP 在右)
    int xStop = w - UI(10) - UI(100);
    int xMkt  = xStop - gap - UI(100);
+   int xLmt  = xMkt  - gap - UI(100);
+   ObjectSetInteger(0, LimitName(),  OBJPROP_XDISTANCE, xLmt);
+   ObjectSetInteger(0, LimitName(),  OBJPROP_YDISTANCE, y);
    ObjectSetInteger(0, MarketName(), OBJPROP_XDISTANCE, xMkt);
    ObjectSetInteger(0, MarketName(), OBJPROP_YDISTANCE, y);
    ObjectSetInteger(0, StopName(),   OBJPROP_XDISTANCE, xStop);
@@ -1569,6 +1696,12 @@ void UpdateUI()
    color  stpBg   = (side == DIR_UP) ? C'76,175,80' : ((side == DIR_DOWN) ? C'244,67,54' : C'140,140,140');
    ObjectSetString (0, StopName(), OBJPROP_TEXT, stpText);
    ObjectSetInteger(0, StopName(), OBJPROP_BGCOLOR, stpBg);
+
+   // 限价单按钮: 与市价同方向, 用更深的同色系区分"被动/主动"
+   string lmtText = (side == DIR_UP) ? "BUY LMT" : ((side == DIR_DOWN) ? "SELL LMT" : "--");
+   color  lmtBg   = (side == DIR_UP) ? C'46,125,50' : ((side == DIR_DOWN) ? C'183,28,28' : C'140,140,140');
+   ObjectSetString (0, LimitName(), OBJPROP_TEXT, lmtText);
+   ObjectSetInteger(0, LimitName(), OBJPROP_BGCOLOR, lmtBg);
 
    ObjectSetString(0, RiskName(), OBJPROP_TEXT, RiskText());
 
@@ -1785,6 +1918,13 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
         {
          PlaceStop();
          ObjectSetInteger(0, StopName(), OBJPROP_STATE, false);
+         ChartRedraw(0);
+         return;
+        }
+      if(sparam == LimitName())
+        {
+         PlaceLimit();
+         ObjectSetInteger(0, LimitName(), OBJPROP_STATE, false);
          ChartRedraw(0);
          return;
         }

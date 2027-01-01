@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.80"
+#property version   "1.81"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.81: 三个下单按钮统一色系 (以 STP 为基准), 左→右 LMT/MKT/STP 由浅入深"
 #property description "v1.80: 新增 LMT 按钮 (左于 MARKET) — 按当前价挂限价单消除滑点; 有挂单时止损线停止自动跟随"
 #property description "v1.70: 止盈改为 2R/3R 各一半; 浮盈达 1R 自动推平保 (底部 AUTO 按钮可关闭, 状态记忆)"
 #property description "v1.60: 止损线中部新增 ▲/▼ 微调按钮 (每次移动上一根K线振幅)"
@@ -1687,21 +1688,45 @@ void UpdateUI()
    int side = Side();
    g_side = side;
 
+   // 三档下单按钮共用一套色系 (以 STP 为基准色), 从左到右由浅入深:
+   //   LMT (最浅) → MKT (中间) → STP (基准/最深)
+   color lmtBg, mktBg, stpBg;
+   color lmtFg = clrBlack, mktFg = clrBlack, stpFg = clrWhite;
+   if(side == DIR_UP)
+     {
+      lmtBg = C'174,219,176';
+      mktBg = C'126,197,129';
+      stpBg = C'76,175,80';
+     }
+   else if(side == DIR_DOWN)
+     {
+      lmtBg = C'250,170,165';
+      mktBg = C'247,120,110';
+      stpBg = C'244,67,54';
+     }
+   else
+     {
+      lmtBg = C'200,200,200';
+      mktBg = C'168,168,168';
+      stpBg = C'140,140,140';
+      lmtFg = clrBlack;
+      mktFg = clrBlack;
+     }
+
    string mktText = (side == DIR_UP) ? "BUY MKT" : ((side == DIR_DOWN) ? "SELL MKT" : "--");
-   color  mktBg   = (side == DIR_UP) ? C'76,175,80' : ((side == DIR_DOWN) ? C'244,67,54' : C'140,140,140');
    ObjectSetString (0, MarketName(), OBJPROP_TEXT, mktText);
    ObjectSetInteger(0, MarketName(), OBJPROP_BGCOLOR, mktBg);
+   ObjectSetInteger(0, MarketName(), OBJPROP_COLOR, mktFg);
 
    string stpText = (side == DIR_UP) ? "BUY STP" : ((side == DIR_DOWN) ? "SELL STP" : "--");
-   color  stpBg   = (side == DIR_UP) ? C'76,175,80' : ((side == DIR_DOWN) ? C'244,67,54' : C'140,140,140');
    ObjectSetString (0, StopName(), OBJPROP_TEXT, stpText);
    ObjectSetInteger(0, StopName(), OBJPROP_BGCOLOR, stpBg);
+   ObjectSetInteger(0, StopName(), OBJPROP_COLOR, stpFg);
 
-   // 限价单按钮: 与市价同方向, 用更深的同色系区分"被动/主动"
    string lmtText = (side == DIR_UP) ? "BUY LMT" : ((side == DIR_DOWN) ? "SELL LMT" : "--");
-   color  lmtBg   = (side == DIR_UP) ? C'46,125,50' : ((side == DIR_DOWN) ? C'183,28,28' : C'140,140,140');
    ObjectSetString (0, LimitName(), OBJPROP_TEXT, lmtText);
    ObjectSetInteger(0, LimitName(), OBJPROP_BGCOLOR, lmtBg);
+   ObjectSetInteger(0, LimitName(), OBJPROP_COLOR, lmtFg);
 
    ObjectSetString(0, RiskName(), OBJPROP_TEXT, RiskText());
 

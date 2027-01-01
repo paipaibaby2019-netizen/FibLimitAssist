@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.90"
+#property version   "1.91"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.91: LOCK/UNLOCK 按钮加宽到 96px, 修复 UNLOCK 首字母被裁切"
 #property description "v1.90: 三个下单按钮统一用 STP 配色; 底部新增 LOCK/UNLOCK 控制止损线是否跟随最新收盘K线 (默认 UNLOCK)"
 #property description "v1.81: 三个下单按钮统一色系 (以 STP 为基准), 左→右 LMT/MKT/STP 由浅入深"
 #property description "v1.80: 新增 LMT 按钮 (左于 MARKET) — 按当前价挂限价单消除滑点; 有挂单时止损线停止自动跟随"
@@ -1536,7 +1537,7 @@ void CreateAllButtons()
                   "止损线下移一根K线的振幅 (上一根已收线K线 high-low)");
    CreateUIButton(AutoName(),    60, "AUTO",   C'40,140,90',
                   "自动推平保开关: AUTO = 浮盈达 1R 自动把 SL 移到开仓价 / OFF = 关闭");
-   CreateUIButton(LockName(),    84, "UNLOCK", C'90,120,150',
+   CreateUIButton(LockName(),    96, "UNLOCK", C'90,120,150',
                   "止损线跟随开关: UNLOCK = 空仓时自动跟随最新已收线K线 / LOCK = 锁定不动");
    CreateInfoLabels();
   }
@@ -1651,7 +1652,7 @@ void LayoutUI()
    int bw    = UI(90);
    int ew    = UI(60);
    int aw    = UI(60);
-   int lw    = UI(84);
+   int lw    = UI(96);
    int bGap  = gap;
    int total = ew + bGap + aw + bGap + lw + bGap + bw * 2 + bGap;
    int xb    = (w - total) / 2;

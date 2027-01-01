@@ -1159,7 +1159,7 @@ void PlaceMarket()
      {
       SendMarketOrder(dir, sl, tp1, lot1);
       Print("[PATools] 手数不足以等分两段, 已单笔下单 (", DoubleToString(lot1, InpLotDecimals),
-            "手, TP=1R=", DoubleToString(tp1, _Digits), ")");
+            "手, TP=", DoubleToString(tp1, _Digits), ")");
      }
   }
 

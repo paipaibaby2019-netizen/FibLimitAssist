@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.60"
+#property version   "1.70"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.70: 止盈改为 2R/3R 各一半; 浮盈达 1R 自动推平保 (底部 AUTO 按钮可关闭, 状态记忆)"
 #property description "v1.60: 止损线中部新增 ▲/▼ 微调按钮 (每次移动上一根K线振幅)"
 #property description "v1.52: RESET 改为对准正在进行的那根K线的低/高价 (空仓自动跟随仍用已收线K线)"
 #property description "v1.51: 默认两段止盈改为 1R 平一半 / 2R 平一半"
@@ -21,7 +22,7 @@
 #property description "v1.20: 按钮与止损线水平对齐; MARKET/STOP 靠右, RISK/HALF/ALL/EVEN 靠左并各自配色; 计数字号缩小; 空仓时止损线自动跟随最新收盘K线的低/高价"
 #property description "v1.10: K线计数与 EMA 仅统计 RTH 常规时段 (默认纽约 09:30-16:00), 自动处理美国夏令时/冬令时"
 #property description "止损线 (可拖动) + MARKET/STOP/HALF/ALL/EVEN + 风险比例 0.5/1/2/3/5%"
-#property description "止盈两段: 1R 平一半, 2R 平一半"
+#property description "止盈两段: 2R 平一半, 3R 平一半; 浮盈达 1R 自动推平保 (AUTO 按钮可关)"
 
 //------------------------------ 输入参数 ------------------------------//
 input group "=== Style ==="
@@ -53,8 +54,8 @@ input int    InpLookbackBars= 1000;       // 历史回放根数 (启动时重建
 input group "=== Trade ==="
 input color  InpSLColor     = C'244,67,54';    // 止损线颜色
 input double InpRiskDefault = 0.5;             // 启动风险比例 (%)
-input double InpTP1_R       = 1.0;             // 第一段止盈 (倍 R)
-input double InpTP2_R       = 2.0;             // 第二段止盈 (倍 R)
+input double InpTP1_R       = 2.0;             // 第一段止盈 (倍 R)
+input double InpTP2_R       = 3.0;             // 第二段止盈 (倍 R)
 input int    InpLotDecimals = 2;               // 手数截断小数位
 input long   InpMagic       = 20261228;        // 魔术号
 input string InpOrderComment= "PATools";       // 订单注释
@@ -68,6 +69,7 @@ string   g_prefix   = "PA_";
 double   g_uiScale  = 1.0;
 
 double   g_slPrice      = 0.0;    // 止损线价格
+bool     g_autoBE       = true;   // 自动推平保开关 (AUTO 按钮)
 int      g_side         = DIR_FLAT; // 当前方向 (由止损线与现价关系判定)
 double   g_riskPercent  = 0.5;    // 当前风险比例 (%)
 double   g_riskValues[5] = {0.5, 1.0, 2.0, 3.0, 5.0};
@@ -120,6 +122,7 @@ string CdownName()  { return g_prefix + "CDOWN"; }   // K线收盘倒计时 (底
 string EmaBtnName() { return g_prefix + "EMAMODE"; } // EMA 模式切换 (RTH / ETH)
 string UpName()     { return g_prefix + "SLUP"; }    // 止损线上移一格
 string DownName()   { return g_prefix + "SLDN"; }    // 止损线下移一格
+string AutoName()   { return g_prefix + "AUTOBE"; }  // 自动推平保开关
 
 // 颜色按透明度混入背景色 (MT5 OBJ_RECTANGLE 不支持 alpha, 用混色模拟)
 //   MQL5 的 color 内部为 0x00BBGGRR, 分量需按位取出
@@ -844,6 +847,101 @@ void MoveSLOneBar(int dir)
          " 新位置=", DoubleToString(g_slPrice, _Digits));
   }
 
+//------------------------------ 自动推平保 ------------------------------//
+// 每笔仓位的 1R 记录 (按 ticket 存 GlobalVariable), 推保后仍能据此判断后续
+string RKey(ulong ticket) { return g_prefix + "R_" + IntegerToString((long)ticket); }
+
+// 取该仓位的 1R; 首次见到时用 |开仓价 − 当前SL| 计算并固化
+double GetPositionR(ulong ticket, double entry, double sl)
+  {
+   string key = RKey(ticket);
+   if(GlobalVariableCheck(key)) return GlobalVariableGet(key);
+   double r = MathAbs(entry - sl);
+   if(sl <= 0.0 || r <= 0.0) return 0.0;   // SL 未设或已等于开仓价 → 无法确定 R
+   GlobalVariableSet(key, r);
+   return r;
+  }
+
+// 修改单笔仓位的 SL (TP 保持不变)
+bool MovePositionSL(ulong ticket, double newSL)
+  {
+   if(!PositionSelectByTicket(ticket)) return false;
+   MqlTradeRequest req;
+   MqlTradeResult  res;
+   ZeroMemory(req);
+   ZeroMemory(res);
+   req.action   = TRADE_ACTION_SLTP;
+   req.position = ticket;
+   req.symbol   = _Symbol;
+   req.sl       = NormalizeDouble(newSL, _Digits);
+   req.tp       = PositionGetDouble(POSITION_TP);
+
+   if(OrderSend(req, res) && (res.retcode == TRADE_RETCODE_DONE || res.retcode == TRADE_RETCODE_PLACED))
+      return true;
+   Print("[PATools] 改SL失败 ticket=", ticket, " retcode=", res.retcode, " ", res.comment);
+   return false;
+  }
+
+// 扫描当前品种持仓: 浮盈 >= 1R 且尚未保本 → SL 移到开仓价
+void CheckAutoBE()
+  {
+   if(!g_autoBE) return;
+   double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tick <= 0.0) tick = _Point;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   if(bid <= 0.0 || ask <= 0.0) return;
+   double tol = tick * 0.5;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+
+      long   type  = PositionGetInteger(POSITION_TYPE);
+      double entry = PositionGetDouble(POSITION_PRICE_OPEN);
+      double sl    = PositionGetDouble(POSITION_SL);
+
+      double r = GetPositionR(ticket, entry, sl);
+      if(r <= 0.0) continue;
+
+      if(type == POSITION_TYPE_BUY)
+        {
+         if(sl > 0.0 && sl >= entry - tol) continue;          // 已在保本或更好
+         if(bid - entry < r) continue;                        // 浮盈未达 1R
+         if(MovePositionSL(ticket, entry))
+            Print("[PATools] 推平保(多): ticket=", ticket,
+                  " 浮盈=", DoubleToString(bid - entry, _Digits),
+                  " R=", DoubleToString(r, _Digits));
+        }
+      else
+         if(type == POSITION_TYPE_SELL)
+           {
+            if(sl > 0.0 && sl <= entry + tol) continue;
+            if(entry - ask < r) continue;
+            if(MovePositionSL(ticket, entry))
+               Print("[PATools] 推平保(空): ticket=", ticket,
+                     " 浮盈=", DoubleToString(entry - ask, _Digits),
+                     " R=", DoubleToString(r, _Digits));
+           }
+     }
+  }
+
+// 清理已平仓仓位的 1R 记录
+void CleanupRRecords()
+  {
+   string pfx = g_prefix + "R_";
+   int    len = StringLen(pfx);
+   for(int i = GlobalVariablesTotal() - 1; i >= 0; i--)
+     {
+      string name = GlobalVariableName(i);
+      if(StringFind(name, pfx) != 0) continue;
+      long t = StringToInteger(StringSubstr(name, len));
+      if(t <= 0 || !PositionSelectByTicket((ulong)t)) GlobalVariableDel(name);
+     }
+  }
+
 ENUM_ORDER_TYPE_FILLING GetFillModeFor(string sym)
   {
    long mode = SymbolInfoInteger(sym, SYMBOL_FILLING_MODE);
@@ -969,7 +1067,7 @@ void SendStopOrder(int dir, double price, double sl, double tp, double lot)
          " SL=", DoubleToString(sl, _Digits), " TP=", DoubleToString(tp, _Digits));
   }
 
-// MARKET: 市价开两笔, TP1 = 1R 一半, TP2 = 2R 一半; SL = 止损线
+// MARKET: 市价开两笔, TP1 = 2R 一半, TP2 = 3R 一半; SL = 止损线
 void PlaceMarket()
   {
    int dir = Side();
@@ -1004,8 +1102,8 @@ void PlaceMarket()
      {
       SendMarketOrder(dir, sl, tp1, lot1);
       SendMarketOrder(dir, sl, tp2, lot2);
-      Print("[PATools] 两段建仓: 1R段=", DoubleToString(lot1, InpLotDecimals), "手 TP=", DoubleToString(tp1, _Digits),
-            " | 2R段=", DoubleToString(lot2, InpLotDecimals), "手 TP=", DoubleToString(tp2, _Digits),
+      Print("[PATools] 两段建仓: 首段=", DoubleToString(lot1, InpLotDecimals), "手 TP=", DoubleToString(tp1, _Digits),
+            " | 次段=", DoubleToString(lot2, InpLotDecimals), "手 TP=", DoubleToString(tp2, _Digits),
             " | 合计=", DoubleToString(lot1 + lot2, InpLotDecimals),
             "手 (风险计算手数=", DoubleToString(lot, InpLotDecimals), ")");
      }
@@ -1070,8 +1168,8 @@ void PlaceStop()
      {
       SendStopOrder(dir, entry, sl, tp1, lot1);
       SendStopOrder(dir, entry, sl, tp2, lot2);
-      Print("[PATools] 两段挂单: 1R段=", DoubleToString(lot1, InpLotDecimals), "手 TP=", DoubleToString(tp1, _Digits),
-            " | 2R段=", DoubleToString(lot2, InpLotDecimals), "手 TP=", DoubleToString(tp2, _Digits),
+      Print("[PATools] 两段挂单: 首段=", DoubleToString(lot1, InpLotDecimals), "手 TP=", DoubleToString(tp1, _Digits),
+            " | 次段=", DoubleToString(lot2, InpLotDecimals), "手 TP=", DoubleToString(tp2, _Digits),
             " | 合计=", DoubleToString(lot1 + lot2, InpLotDecimals),
             "手 (风险计算手数=", DoubleToString(lot, InpLotDecimals), ")");
      }
@@ -1289,7 +1387,7 @@ bool CreateUIButton(string name, int w, string text, color bg, string tip)
 void CreateAllButtons()
   {
    CreateUIButton(MarketName(), 100, "MARKET", C'140,140,140',
-                  "市价下单: 止损=止损线, 止盈分两段 (1R 平一半 / 2R 平一半)");
+                  "市价下单: 止损=止损线, 止盈分两段 (2R 平一半 / 3R 平一半)");
    CreateUIButton(StopName(),   100, "STOP",   C'140,140,140',
                   "突破挂单: 最新已收线K线 High+1tick (多) / Low-1tick (空), SL=止损线, 两段止盈");
    CreateUIButton(RiskName(),    62, RiskText(), C'76,175,80',
@@ -1307,6 +1405,8 @@ void CreateAllButtons()
                   "止损线上移一根K线的振幅 (上一根已收线K线 high-low)");
    CreateUIButton(DownName(),    34, "▼",      C'90,96,104',
                   "止损线下移一根K线的振幅 (上一根已收线K线 high-low)");
+   CreateUIButton(AutoName(),    60, "AUTO",   C'40,140,90',
+                  "自动推平保开关: AUTO = 浮盈达 1R 自动把 SL 移到开仓价 / OFF = 关闭");
    CreateInfoLabels();
   }
 
@@ -1413,11 +1513,12 @@ void LayoutUI()
    ObjectSetInteger(0, DownName(), OBJPROP_XDISTANCE, xm + mw + gap);
    ObjectSetInteger(0, DownName(), OBJPROP_YDISTANCE, yMid);
 
-   // 底部居中: [RTH] [CANCEL] [RESET]
+   // 底部居中: [RTH] [AUTO] [CANCEL] [RESET]
    int bw    = UI(90);
    int ew    = UI(60);
+   int aw    = UI(60);
    int bGap  = gap;
-   int total = ew + bGap + bw * 2 + bGap;
+   int total = ew + bGap + aw + bGap + bw * 2 + bGap;
    int xb    = (w - total) / 2;
    if(xb < UI(10)) xb = UI(10);
    int yb    = h - UI(10) - btnH;
@@ -1425,7 +1526,10 @@ void LayoutUI()
 
    ObjectSetInteger(0, EmaBtnName(), OBJPROP_XDISTANCE, xb);
    ObjectSetInteger(0, EmaBtnName(), OBJPROP_YDISTANCE, yb);
-   int xc = xb + ew + bGap;
+   int xa = xb + ew + bGap;
+   ObjectSetInteger(0, AutoName(),   OBJPROP_XDISTANCE, xa);
+   ObjectSetInteger(0, AutoName(),   OBJPROP_YDISTANCE, yb);
+   int xc = xa + aw + bGap;
    ObjectSetInteger(0, CancelName(), OBJPROP_XDISTANCE, xc);
    ObjectSetInteger(0, CancelName(), OBJPROP_YDISTANCE, yb);
    ObjectSetInteger(0, ResetName(),  OBJPROP_XDISTANCE, xc + bw + bGap);
@@ -1482,6 +1586,12 @@ void UpdateUI()
    ObjectSetString (0, EmaBtnName(), OBJPROP_TEXT, (g_emaMode == 0) ? "RTH" : "ETH");
    ObjectSetInteger(0, EmaBtnName(), OBJPROP_BGCOLOR,
                     (g_emaMode == 0) ? C'0,121,107' : C'84,110,122');
+
+   // 自动推平保开关: AUTO (绿) / OFF (灰)
+   ObjectSetString (0, AutoName(), OBJPROP_TEXT, g_autoBE ? "AUTO" : "OFF");
+   ObjectSetInteger(0, AutoName(), OBJPROP_BGCOLOR,
+                    g_autoBE ? C'40,140,90' : C'110,110,110');
+   ObjectSetInteger(0, AutoName(), OBJPROP_COLOR, clrWhite);
 
    ChartRedraw(0);
   }
@@ -1543,6 +1653,11 @@ int OnInit()
    g_emaMode = 0;
    if(GlobalVariableCheck(g_prefix + "emamode"))
       g_emaMode = (GlobalVariableGet(g_prefix + "emamode") > 0.5) ? 1 : 0;
+
+   // 自动推平保开关 (默认 ON)
+   g_autoBE = true;
+   if(GlobalVariableCheck(g_prefix + "autobe"))
+      g_autoBE = (GlobalVariableGet(g_prefix + "autobe") > 0.5);
 
    // RTH 参数解析
    int rs = ParseHHMM(InpRthStart);
@@ -1634,13 +1749,24 @@ void OnTick()
       UpdateUI();
      }
 
+   CheckAutoBE();              // 浮盈达 1R 自动推平保
+
    if(Side() != g_side) { UpdateUI(); LayoutUI(); }
   }
 
-// 定时器: 每秒刷新纽约时钟 + 收盘倒计时
+// 定时器: 每秒刷新纽约时钟 + 收盘倒计时 + 检查推平保
 void OnTimer()
   {
    UpdateClockLabels();
+   CheckAutoBE();
+
+   static datetime lastClean = 0;
+   datetime now = TimeTradeServer();
+   if(now > 0 && now - lastClean >= 60)
+     {
+      lastClean = now;
+      CleanupRRecords();
+     }
    ChartRedraw(0);
   }
 
@@ -1720,6 +1846,16 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
         {
          MoveSLOneBar(-1);
          ObjectSetInteger(0, DownName(), OBJPROP_STATE, false);
+         return;
+        }
+      if(sparam == AutoName())
+        {
+         g_autoBE = !g_autoBE;
+         GlobalVariableSet(g_prefix + "autobe", g_autoBE ? 1.0 : 0.0);
+         ObjectSetInteger(0, AutoName(), OBJPROP_STATE, false);
+         UpdateUI();
+         ChartRedraw(0);
+         Print("[PATools] 自动推平保: ", g_autoBE ? "ON" : "OFF");
          return;
         }
       return;

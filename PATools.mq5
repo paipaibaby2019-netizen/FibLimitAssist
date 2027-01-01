@@ -8,8 +8,9 @@
 //       加载位置为"专家顾问"。
 //+------------------------------------------------------------------+
 #property copyright "PATools"
-#property version   "1.81"
+#property version   "1.90"
 #property description "RTH 当日K线计数 (每 X 根标注) + EMA + 上涨/下跌缺口"
+#property description "v1.90: 三个下单按钮统一用 STP 配色; 底部新增 LOCK/UNLOCK 控制止损线是否跟随最新收盘K线 (默认 UNLOCK)"
 #property description "v1.81: 三个下单按钮统一色系 (以 STP 为基准), 左→右 LMT/MKT/STP 由浅入深"
 #property description "v1.80: 新增 LMT 按钮 (左于 MARKET) — 按当前价挂限价单消除滑点; 有挂单时止损线停止自动跟随"
 #property description "v1.70: 止盈改为 2R/3R 各一半; 浮盈达 1R 自动推平保 (底部 AUTO 按钮可关闭, 状态记忆)"
@@ -73,6 +74,7 @@ double   g_uiScale  = 1.0;
 
 double   g_slPrice      = 0.0;    // 止损线价格
 bool     g_autoBE       = true;   // 自动推平保开关 (AUTO 按钮)
+bool     g_slLocked     = false;  // 止损线跟随锁定 (LOCK 按钮): true=停止跟随
 int      g_side         = DIR_FLAT; // 当前方向 (由止损线与现价关系判定)
 double   g_riskPercent  = 0.5;    // 当前风险比例 (%)
 double   g_riskValues[5] = {0.5, 1.0, 2.0, 3.0, 5.0};
@@ -127,6 +129,7 @@ string UpName()     { return g_prefix + "SLUP"; }    // 止损线上移一格
 string DownName()   { return g_prefix + "SLDN"; }    // 止损线下移一格
 string AutoName()   { return g_prefix + "AUTOBE"; }  // 自动推平保开关
 string LimitName()  { return g_prefix + "LIMIT"; }   // 限价单 (回踩) 按钮
+string LockName()   { return g_prefix + "SLLOCK"; }  // 止损线跟随锁定
 
 // 颜色按透明度混入背景色 (MT5 OBJ_RECTANGLE 不支持 alpha, 用混色模拟)
 //   MQL5 的 color 内部为 0x00BBGGRR, 分量需按位取出
@@ -784,9 +787,10 @@ bool HasPendingOrders()
   }
 
 // 空仓且无挂单时: 止损线自动跟随最近一根已收线K线
-//   有持仓 → 线=持仓止损位; 有挂单 → 线是挂单的止损基准, 都不能动
+//   锁定 (LOCK) / 有持仓 / 有挂单 → 都不跟随
 void AutoFollowSL()
   {
+   if(g_slLocked) return;
    if(HasPositions()) return;
    if(HasPendingOrders()) return;
    SnapSLToLastBar();
@@ -1532,6 +1536,8 @@ void CreateAllButtons()
                   "止损线下移一根K线的振幅 (上一根已收线K线 high-low)");
    CreateUIButton(AutoName(),    60, "AUTO",   C'40,140,90',
                   "自动推平保开关: AUTO = 浮盈达 1R 自动把 SL 移到开仓价 / OFF = 关闭");
+   CreateUIButton(LockName(),    84, "UNLOCK", C'90,120,150',
+                  "止损线跟随开关: UNLOCK = 空仓时自动跟随最新已收线K线 / LOCK = 锁定不动");
    CreateInfoLabels();
   }
 
@@ -1641,12 +1647,13 @@ void LayoutUI()
    ObjectSetInteger(0, DownName(), OBJPROP_XDISTANCE, xm + mw + gap);
    ObjectSetInteger(0, DownName(), OBJPROP_YDISTANCE, yMid);
 
-   // 底部居中: [RTH] [AUTO] [CANCEL] [RESET]
+   // 底部居中: [RTH] [AUTO] [LOCK] [CANCEL] [RESET]
    int bw    = UI(90);
    int ew    = UI(60);
    int aw    = UI(60);
+   int lw    = UI(84);
    int bGap  = gap;
-   int total = ew + bGap + aw + bGap + bw * 2 + bGap;
+   int total = ew + bGap + aw + bGap + lw + bGap + bw * 2 + bGap;
    int xb    = (w - total) / 2;
    if(xb < UI(10)) xb = UI(10);
    int yb    = h - UI(10) - btnH;
@@ -1657,7 +1664,10 @@ void LayoutUI()
    int xa = xb + ew + bGap;
    ObjectSetInteger(0, AutoName(),   OBJPROP_XDISTANCE, xa);
    ObjectSetInteger(0, AutoName(),   OBJPROP_YDISTANCE, yb);
-   int xc = xa + aw + bGap;
+   int xl = xa + aw + bGap;
+   ObjectSetInteger(0, LockName(),   OBJPROP_XDISTANCE, xl);
+   ObjectSetInteger(0, LockName(),   OBJPROP_YDISTANCE, yb);
+   int xc = xl + lw + bGap;
    ObjectSetInteger(0, CancelName(), OBJPROP_XDISTANCE, xc);
    ObjectSetInteger(0, CancelName(), OBJPROP_YDISTANCE, yb);
    ObjectSetInteger(0, ResetName(),  OBJPROP_XDISTANCE, xc + bw + bGap);
@@ -1688,45 +1698,24 @@ void UpdateUI()
    int side = Side();
    g_side = side;
 
-   // 三档下单按钮共用一套色系 (以 STP 为基准色), 从左到右由浅入深:
-   //   LMT (最浅) → MKT (中间) → STP (基准/最深)
-   color lmtBg, mktBg, stpBg;
-   color lmtFg = clrBlack, mktFg = clrBlack, stpFg = clrWhite;
-   if(side == DIR_UP)
-     {
-      lmtBg = C'174,219,176';
-      mktBg = C'126,197,129';
-      stpBg = C'76,175,80';
-     }
-   else if(side == DIR_DOWN)
-     {
-      lmtBg = C'250,170,165';
-      mktBg = C'247,120,110';
-      stpBg = C'244,67,54';
-     }
-   else
-     {
-      lmtBg = C'200,200,200';
-      mktBg = C'168,168,168';
-      stpBg = C'140,140,140';
-      lmtFg = clrBlack;
-      mktFg = clrBlack;
-     }
+   // 三个下单按钮统一使用 STP 的基准色 (不做深浅区分)
+   color dealBg = (side == DIR_UP) ? C'76,175,80' : ((side == DIR_DOWN) ? C'244,67,54' : C'140,140,140');
+   color dealFg = clrWhite;
 
    string mktText = (side == DIR_UP) ? "BUY MKT" : ((side == DIR_DOWN) ? "SELL MKT" : "--");
    ObjectSetString (0, MarketName(), OBJPROP_TEXT, mktText);
-   ObjectSetInteger(0, MarketName(), OBJPROP_BGCOLOR, mktBg);
-   ObjectSetInteger(0, MarketName(), OBJPROP_COLOR, mktFg);
+   ObjectSetInteger(0, MarketName(), OBJPROP_BGCOLOR, dealBg);
+   ObjectSetInteger(0, MarketName(), OBJPROP_COLOR, dealFg);
 
    string stpText = (side == DIR_UP) ? "BUY STP" : ((side == DIR_DOWN) ? "SELL STP" : "--");
    ObjectSetString (0, StopName(), OBJPROP_TEXT, stpText);
-   ObjectSetInteger(0, StopName(), OBJPROP_BGCOLOR, stpBg);
-   ObjectSetInteger(0, StopName(), OBJPROP_COLOR, stpFg);
+   ObjectSetInteger(0, StopName(), OBJPROP_BGCOLOR, dealBg);
+   ObjectSetInteger(0, StopName(), OBJPROP_COLOR, dealFg);
 
    string lmtText = (side == DIR_UP) ? "BUY LMT" : ((side == DIR_DOWN) ? "SELL LMT" : "--");
    ObjectSetString (0, LimitName(), OBJPROP_TEXT, lmtText);
-   ObjectSetInteger(0, LimitName(), OBJPROP_BGCOLOR, lmtBg);
-   ObjectSetInteger(0, LimitName(), OBJPROP_COLOR, lmtFg);
+   ObjectSetInteger(0, LimitName(), OBJPROP_BGCOLOR, dealBg);
+   ObjectSetInteger(0, LimitName(), OBJPROP_COLOR, dealFg);
 
    ObjectSetString(0, RiskName(), OBJPROP_TEXT, RiskText());
 
@@ -1750,6 +1739,12 @@ void UpdateUI()
    ObjectSetInteger(0, AutoName(), OBJPROP_BGCOLOR,
                     g_autoBE ? C'40,140,90' : C'110,110,110');
    ObjectSetInteger(0, AutoName(), OBJPROP_COLOR, clrWhite);
+
+   // 止损线跟随开关: UNLOCK (蓝灰, 跟随中) / LOCK (琥珀, 已锁定)
+   ObjectSetString (0, LockName(), OBJPROP_TEXT, g_slLocked ? "LOCK" : "UNLOCK");
+   ObjectSetInteger(0, LockName(), OBJPROP_BGCOLOR,
+                    g_slLocked ? C'230,150,30' : C'90,120,150');
+   ObjectSetInteger(0, LockName(), OBJPROP_COLOR, clrWhite);
 
    ChartRedraw(0);
   }
@@ -1816,6 +1811,11 @@ int OnInit()
    g_autoBE = true;
    if(GlobalVariableCheck(g_prefix + "autobe"))
       g_autoBE = (GlobalVariableGet(g_prefix + "autobe") > 0.5);
+
+   // 止损线跟随锁定 (默认 UNLOCK = 跟随)
+   g_slLocked = false;
+   if(GlobalVariableCheck(g_prefix + "sllock"))
+      g_slLocked = (GlobalVariableGet(g_prefix + "sllock") > 0.5);
 
    // RTH 参数解析
    int rs = ParseHHMM(InpRthStart);
@@ -2021,6 +2021,18 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
          UpdateUI();
          ChartRedraw(0);
          Print("[PATools] 自动推平保: ", g_autoBE ? "ON" : "OFF");
+         return;
+        }
+      if(sparam == LockName())
+        {
+         g_slLocked = !g_slLocked;
+         GlobalVariableSet(g_prefix + "sllock", g_slLocked ? 1.0 : 0.0);
+         if(!g_slLocked) AutoFollowSL();     // 解锁后立刻归位一次
+         ObjectSetInteger(0, LockName(), OBJPROP_STATE, false);
+         LayoutUI();
+         UpdateUI();
+         ChartRedraw(0);
+         Print("[PATools] 止损线跟随: ", g_slLocked ? "LOCK (已锁定)" : "UNLOCK (跟随中)");
          return;
         }
       return;
